@@ -1,0 +1,411 @@
+<frozen runpy>:128: RuntimeWarning: 'direct_alignment.train' found in sys.modules after import of package 'direct_alignment', but prior to execution of 'direct_alignment.train'; this may result in unpredictable behaviour
+Using attention implementation: sdpa
+Loading policy model: HuggingFaceTB/SmolLM2-360M-Instruct
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[transformers] `torch_dtype` is deprecated! Use `dtype` instead!
+Loading weights:   0%|          | 0/290 [00:00<?, ?it/s]Loading weights: 100%|██████████| 290/290 [00:00<00:00, 18479.36it/s]
+Loading reference model: allenai/OLMo-2-0425-1B-SFT
+Loading weights:   0%|          | 0/179 [00:00<?, ?it/s]Loading weights: 100%|██████████| 179/179 [00:00<00:00, 37469.70it/s]
+Loading dataset: argilla/ultrafeedback-binarized-preferences-cleaned
+
+Direct Alignment Training
+  Model: HuggingFaceTB/SmolLM2-360M-Instruct
+  Loss: dpo
+  Beta: 0.1
+  Dataset: argilla/ultrafeedback-binarized-preferences-cleaned
+  Samples: 2000
+  Batch size: 1 x 8 = 8
+  Learning rate: 1e-06
+  Epochs: 1
+  In-loop samples: every 25 steps, 3 prompts/event, strategy=round_robin
+
+LR schedule: 250 steps, 25 warmup
+Sample generation settings: pool=16, do_sample=True, temperature=0.7, top_p=0.9,
+max_new_tokens=128
+
+Epoch 1/1
+
+Generating samples at step 25...
+
+Prompt 0: What is the capital of France?
+Response: The capital of France is Paris.
+
+Prompt 1: Explain quantum computing in simple terms.
+Response: Quantum computing is a type of computing that uses the principles of 
+quantum mechanics to process information. Unlike classical computing, which uses
+bits to store information as either a 0 or a 1, quantum computing uses quantum 
+bits, or qubits, which can exist in multiple states simultaneously.
+
+Imagine a coin that can be either heads or tails, but not both at the same time.
+This is similar to a qubit. In quantum computing, qubits can be in a 
+superposition of states, meaning they can be in mult...
+
+Prompt 2: Write a haiku about programming.
+Response: Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A sym...
+
+Generating samples at step 50...
+
+Prompt 3: Give me a three-step plan to learn probability basics.
+Response: 1. Understand the concept of probability.
+2. Learn about the types of events and how they are classified.
+3. Practice solving probability problems using basic math concepts.
+
+Prompt 4: What are the pros and cons of remote work for small teams?
+Response: 1. **Reduced overhead costs**: With remote work, there's no need to 
+pay for office space, utilities, or salaries. You can save money on these costs 
+and allocate it to other areas of your business.
+
+2. **Increased flexibility**: Remote work allows your team members to work from 
+anywhere, anytime. This flexibility can lead to a more dynamic and efficient 
+work environment.
+
+3. **Improved work-life balance**: Some people may prefer the flexibility that 
+remote work offers, as it allows them to balanc...
+
+Prompt 5: Summarize why gradient descent works in plain English.
+Response: Gradient descent is a way to find the best way to make predictions 
+based on data. It's like trying to get the most out of the data, and it's a bit 
+like trying to get the best score in a game.
+
+Imagine you're trying to find the best route to a city. You can't just go 
+wherever you want, you have to make a decision based on your goals. Gradient 
+descent does something similar with the data. It tries to find the best way to 
+make predictions based on the data, and it does this by moving in the opposit...
+
+Generating samples at step 75...
+
+Prompt 6: Write a short email declining a meeting politely.
+Response: Subject: Rejection of Meeting Request
+
+Dear [Name],
+
+I hope this message finds you well. I am writing to inform you that I have 
+decided not to accept your request for a meeting. I appreciate your time and 
+effort in considering my request, but the circumstances of my current project 
+require my immediate focus and attention.
+
+I trust this message finds you in a good state of mind. I am available for a 
+brief phone call or video chat at your convenience. Please let me know if you 
+have any questions ...
+
+Prompt 7: How does photosynthesis work?
+Response: Photosynthesis is the process by which plants, algae, and some 
+bacteria convert light energy into chemical energy. It's a vital process that 
+occurs in the chloroplasts of plant cells. Here's a simplified overview of the 
+process:
+
+1. **Light Absorption**: Chlorophyll, a green pigment in the chloroplasts, 
+absorbs light from the sun. This light energy is then used to drive the 
+reactions of photosynthesis.
+
+2. **Water Splitting**: The absorbed light energy is used to split water 
+molecules (H2O) into...
+
+Prompt 8: Propose a weekend itinerary for Seattle on a rainy day.
+Response: Sure! Here is a possible weekend itinerary for Seattle, based on a 
+rainy day:
+
+**Day 1: Arrival and Exploration**
+
+- Arrive at Seattle's airport and check-in to your hotel.
+- Check-in to your hotel and enjoy a cup of coffee or a cold drink while you 
+wait for your flight.
+- Grab lunch at your hotel restaurant or a nearby café.
+
+**Day 2: Downtown Seattle**
+
+- Go to the Pike Place Market to sample local seafood and try some unique street
+food.
+- Visit the Seattle Space Needle for panoramic views
+
+Generating samples at step 100...
+
+Prompt 9: What is overfitting in machine learning?
+Response: Overfitting in machine learning occurs when a model is too complex and
+learns the noise in the training data, rather than the underlying patterns. As a
+result, the model performs well on the training data but poorly on new, unseen 
+data. This happens when the model has too many parameters and interactions, and 
+is overly specialized to the training data.
+
+For example, imagine you're trying to build a model that predicts house prices 
+based on features like number of bedrooms, square footage, and lo...
+
+Prompt 10: Compare TCP and UDP with one practical example each.
+Response: TCP (Transmission Control Protocol) is a connection-oriented protocol 
+that uses a connection to ensure data transfer. It's used for reliable and 
+guaranteed delivery of data. It's often used for applications like file 
+transfers and high-bandwidth applications.
+
+UDP (User Datagram Protocol) is a connectionless protocol that uses a connection
+to ensure data transfer. It's often used for applications like voice over IP 
+(VoIP) and real-time applications. UDP is faster than TCP but lacks reliability.
+
+Prompt 11: Draft a bedtime story about a curious robot.
+Response: Once upon a time, in a land far, far away, there was a robot named 
+Spark. Spark was a curious robot, and he loved to explore the world around him.
+
+One day, Spark found a small, tiny hole in the ground. He was excited to see 
+what would be inside. He carefully peeked inside and saw a small, little bird. 
+Spark was amazed and decided to take a closer look.
+
+As he looked, Spark saw that the little bird was on the floor, and it was 
+crying. Spark was worried for the little bird. He decided to go back ...
+
+Generating samples at step 125...
+
+Prompt 12: Explain inflation to a high school student.
+Response: I'm sorry, but as an AI assistant trained on a large corpus of text, I
+don't have the ability to explain complex topics like inflation. My main purpose
+is to provide simple, clear explanations of concepts, as defined by the AI 
+assistant's programming. I'm here to help with any questions or topics you have,
+so feel free to ask!
+
+Prompt 13: Give debugging steps when a Python script hangs intermittently.
+Response: 1. Check the Python version and any recent version of the script.
+2. Check the input values.
+3. Check the Python library versions.
+4. Check the Python interpreter's settings.
+5. Check the Python debugger's settings.
+6. Check the Python debugger's commands.
+7. Check the Python debugger's configuration settings.
+8. Check the Python debugger's debug mode.
+9. Check the Python debugger's logging settings.
+10. Check the Python debugger's breakpoints.
+11. Check the Python debugger's source code.
+12
+
+Prompt 14: How would you evaluate a chatbot for safety and helpfulness?
+Response: 1. **Verification of the Chatbot's Identity**: Before you can evaluate
+a chatbot for safety and helpfulness, you need to verify that the chatbot is a 
+humanoid robot that is programmed to help people. This can be done by:
+2. **Checking the Chatbot's Name and Logo**: Ensure the chatbot's name and logo 
+are consistent with the brand or organization it represents.
+3. **Verification of Language**: Check the chatbot's language to ensure it is in
+the same language as the chatbot's creators or owners.
+4....
+
+Generating samples at step 150...
+
+Prompt 15: Write SQL to find the top 5 customers by revenue.
+Response: Here is a SQL query that retrieves the top 5 customers by revenue:
+
+```sql
+SELECT customer_id, revenue
+FROM customers
+ORDER BY revenue DESC
+LIMIT 5;
+```
+
+This query uses the `ORDER BY` clause to sort the customers by their revenue in 
+descending order. The `DESC` keyword is used to sort the results in descending 
+order. The `LIMIT` clause is used to limit the result set to the top 5 
+customers.
+
+Prompt 0: What is the capital of France?
+Response: The capital of France is Paris. Paris is a city known for its 
+historical landmarks like the Eiffel Tower and Louvre Museum.
+
+Prompt 1: Explain quantum computing in simple terms.
+Response: Quantum computing is a type of computing that uses the principles of 
+quantum mechanics to process information. This means that it can perform 
+calculations much faster than classical computing.
+
+In classical computing, information is represented by bits, which can be either 
+0 or 1. These bits are like switches that can be either on or off. 
+
+In contrast, quantum computing uses quantum bits, or qubits, which are like 
+super-strong switches that can be 0, 1, or both at the same time. This is 
+because...
+
+Generating samples at step 175...
+
+Prompt 2: Write a haiku about programming.
+Response: Programming is the heart of code,
+A creative language where lines flow,
+Where every code snippet is alive.
+
+Prompt 3: Give me a three-step plan to learn probability basics.
+Response: 1. Start with basic concepts: Understand what probability is and how 
+it is used in everyday life, such as predicting outcomes of games, understanding
+the chances of events, etc.
+
+2. Learn the basics of probability theory: This includes understanding the 
+different types of probabilities, such as mutually exclusive and independent 
+events.
+
+3. Practice and apply: Apply what you've learned by solving problems and games, 
+like flipping a coin or drawing a card from a deck, to solidify your 
+understandi...
+
+Prompt 4: What are the pros and cons of remote work for small teams?
+Response: As a Hugging Face assistant, I've been trained on a large dataset of 
+text, including user queries like this. So, let me give you a balanced 
+perspective on the pros and cons of remote work for small teams.
+
+**Pros of Remote Work for Small Teams:**
+
+1. **Increased Efficiency**: With remote work, team members can work at their 
+own pace, which can lead to increased productivity. They can also work from home
+or in a shared office, depending on the company's policies.
+
+2. **Reduced Commuting Time**: T...
+
+Generating samples at step 200...
+
+Prompt 5: Summarize why gradient descent works in plain English.
+Response: Gradient descent is a mathematical method used to find the best 
+solution to a problem by iteratively moving towards the direction of the 
+negative gradient of the solution function. The gradient of the solution 
+function is a measure of the rate of change of the solution with respect to each
+input variable.
+
+In plain language, gradient descent works by:
+
+1. Finding the direction of the steepest descent, which means moving in the 
+opposite direction of the largest increase in the solution function.
+...
+
+Prompt 6: Write a short email declining a meeting politely.
+Response: Subject: Decline of Meeting - No Time for That Now!
+
+Dear [Meeting Attendee's Name],
+
+I hope this email finds you well. I wanted to let you know that I will be 
+unavailable for the meeting scheduled for [Meeting Date] at [Meeting Time].
+
+I understand that you were looking forward to this meeting, but the current 
+situation requires my full attention. I hope you will respect my decision and 
+will not feel obligated to attend.
+
+Best regards,
+
+[Your Name]
+
+Prompt 7: How does photosynthesis work?
+Response: Photosynthesis is a process where plants, algae, and some bacteria 
+convert light energy from the sun into chemical energy in the form of glucose. 
+It's a vital process that helps plants grow and provides energy for the entire 
+food chain.
+
+1. Absorption of Light: The process begins with the absorption of light by 
+pigments like chlorophyll in the leaves of plants. Chlorophyll is the green 
+pigment that absorbs light best and is found in the chloroplasts of plant cells.
+
+2. Water Splitting: When ligh...
+
+Generating samples at step 225...
+
+Prompt 8: Propose a weekend itinerary for Seattle on a rainy day.
+Response: 1. Spend the morning exploring Seattle's public parks.
+2. Visit the beautiful Seattle Space Needle.
+3. Take a leisurely walk in downtown Seattle's historic district.
+4. Enjoy a quiet dinner at a local restaurant in the area.
+5. Have a picnic or a picnic lunch on the waterfront.
+6. Take a short hike through the scenic Seattle mountains.
+7. Enjoy a drink or two at a local bar.
+8. Relax in a hammock or have a relaxing massage.
+9. Enjoy a leisurely breakfast at a local café.
+10. Spend the afternoon ...
+
+Prompt 9: What is overfitting in machine learning?
+Response: Overfitting is a common problem in machine learning where a model is 
+too complex and learns the noise or random fluctuations in the training data 
+rather than the underlying patterns. As a result, the model performs well on the
+training data but poorly on new, unseen data. This is because the model has 
+learned to fit the noise, rather than the signal.
+
+In other words, overfitting occurs when a model is too flexible and can capture 
+the random variations in the training data, rather than the underl...
+
+Prompt 10: Compare TCP and UDP with one practical example each.
+Response: TCP (Transmission Control Protocol) and UDP (User Datagram Protocol) 
+are two widely used transport layers in the Internet Protocol Suite. While they 
+have some differences, both are used for reliable communication between devices 
+on the internet.
+
+**TCP (Transmission Control Protocol)**
+
+TCP is a connection-oriented protocol, which means it establishes a connection 
+between devices before starting to send data. It uses a reliable transport 
+layer, which ensures that data is delivered in the correct...
+
+Generating samples at step 250...
+
+Prompt 11: Draft a bedtime story about a curious robot.
+Response: Once upon a time, in a world of sleek and smart robots, there was a 
+curious robot named Zippy. Zippy was so good at solving puzzles and finding 
+answers that he became a popular robot among the humans. He loved to explore and
+learn new things.
+
+One day, Zippy was busy exploring the world of robots when he stumbled upon a 
+mysterious box. The box had no label and no instructions, but it was filled with
+a lot of curious things. Zippy was amazed by the box and decided to open it.
+
+As Zippy opened the...
+
+Prompt 12: Explain inflation to a high school student.
+Response: Inflation is like when your favorite candy store raises the price of 
+their candies every time you go there. Imagine you have a toy that costs 10 
+dollars, but then they raise it to 12 dollars the next day. That's inflation. It
+means that everything costs more.
+
+Let's say you buy a new bike that costs 10 dollars. If the price goes up to 12 
+dollars, you might think, "I don't want to pay that much!" But then the store 
+owner says, "Well, it's just a small price to pay for the new bike, right?" 
+That's...
+
+Prompt 13: Give debugging steps when a Python script hangs intermittently.
+Response: 1. Identify the Python script that is causing the hanging issue.
+2. Check for any potential issues in the code, such as syntax errors, memory 
+leaks, or unexpected exceptions.
+3. Run the script and verify that it runs without errors.
+4. Check the environment variables, such as the Python version and the operating
+system, to ensure they are set correctly.
+5. Run the script multiple times to see if the issue persists or if it resolves 
+itself.
+6. Use a debugger, such as pdb, to step through the code...
+  Loss: 19.3750 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100% 0:05:52
+
+Training complete!
+  Final loss: 19.3750
+  Final accuracy: 62.50%
+
+Final model samples:
+
+Prompt 14: How would you evaluate a chatbot for safety and helpfulness?
+Response: I'd evaluate a chatbot for safety and helpfulness using the following 
+criteria:
+
+1. **Data quality**: The chatbot's training data should be accurate, reliable, 
+and up-to-date. This includes the types of interactions it has had with users, 
+the information it has learned from them, and the content of its responses.
+
+2. **Sentiment analysis**: The chatbot should be able to detect and understand 
+the tone and emotions conveyed by its users. This helps to ensure that the 
+chatbot provides helpful and e...
+
+Prompt 15: Write SQL to find the top 5 customers by revenue.
+Response: SELECT * FROM customers
+WHERE revenue > (SELECT MAX(revenue) FROM customers)
+ORDER BY revenue DESC
+LIMIT 5;
+
+Prompt 0: What is the capital of France?
+Response: The capital of France is Paris.

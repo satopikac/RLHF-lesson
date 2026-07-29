@@ -1,0 +1,658 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>附录 A · 术语与定义 — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; Nathan Lambert</div>
+  <div class="eyebrow">APPENDIX A</div>
+  <h1>附录 A · 术语与定义</h1>
+  <p class="subtitle">全书的符号表与术语速查手册：每个记号的数学形式、中英文名、量纲与形状、首次出现的章节，外加优势函数、KL 估计器、on-policy 三个高频卡点的展开解释。</p>
+  <div class="meta">
+    <span>原章节：appendix-a-definitions.md</span>
+    <span>对应讲座：lec0 预备知识</span>
+    <span><a href="https://rlhfbook.com/c/appendix-a-definitions.html">英文原文</a></span>
+  </div>
+</header>
+
+<section>
+<h2>0. 这一页怎么用</h2>
+
+<p>这是全书唯一一页<strong>不需要按顺序读</strong>的内容。它的设计目标只有一个：当你在第 6 章看到 $\hat A_t^{\mathrm{GAE}(\gamma,\lambda)}$、在第 8 章看到 $\beta\log\frac{\pi_\theta}{\pi_{\text{ref}}}$、在第 15 章看到 $k_3$ 时，能在三十秒内查到「这个符号是什么、量纲是什么、在哪一章被定义」，然后跳回去继续读。</p>
+
+<p>它做了三件正文里做不了的事。<strong>一，把符号按「概念族」而不是按章节重排</strong>——四张表分别覆盖语言模型与文本、强化学习基础、概率与信息论、RLHF 专有，正好对应你读一篇后训练论文所需的四类背景。<strong>二，给出量纲和张量形状</strong>；论文从不写「$r$ 是标量、$A_t$ 是长为 $|y|$ 的向量、$\rho_t$ 是逐 token 的比值」，而这恰恰是把公式翻成代码时唯一会出错的地方。<strong>三，把三个最容易读错的概念单独展开</strong>：优势函数（第 4 节）、KL 的三种估计器（第 6 节）、on-policy 与 off-policy（第 8 节）。</p>
+
+<div class="box key">
+<span class="box-title">最小可用符号集</span>
+<p>如果只记七个符号，记这七个，它们能覆盖本书 90% 的公式：</p>
+<ul>
+<li>$x$ — prompt（输入），$y$ — completion（模型生成的回复），$y_t$ — 回复的第 $t$ 个 token。</li>
+<li>$\pi_\theta(y\mid x)$ — <strong>策略</strong>，就是正在训练的语言模型本身；$\theta$ 永远指它的参数。</li>
+<li>$\pi_{\text{ref}}$ — <strong>参考模型</strong>，冻结不动的权重快照，通常就是 SFT 检查点。</li>
+<li>$r_\phi(x,y)$ — <strong>奖励模型</strong>给整条回复打的标量分；$\phi$ 是它的参数，跑 RL 时不更新。</li>
+<li>$A$ — <strong>优势</strong>，「这个样本比同批次的平均水平好多少」，策略梯度的乘子。</li>
+<li>$\mathcal{D}_{\text{KL}}(\pi_\theta\|\pi_{\text{ref}})$ — 策略离参考模型有多远，用来做正则。</li>
+<li>$\beta$ — KL 惩罚的系数（在 DPO 里含义不同，见第 10 节的陷阱表）。</li>
+</ul>
+<p>整本书的目标函数都可以塞进同一个模板：$\max_\theta\ \E_{x\sim\mathcal{D},\,y\sim\pi_\theta}[r_\phi(x,y)] - \beta\,\mathcal{D}_{\text{KL}}(\pi_\theta\|\pi_{\text{ref}})$。剩下的十几章都在回答「这个式子怎么解」。</p>
+</div>
+</section>
+
+<section>
+<h2>1. 语言模型速览：本书的建模对象</h2>
+
+<p>全书所有算法都作用在同一类对象上：一个<strong>自回归语言模型</strong>。所谓自回归（autoregressive），意思只有一句话——<strong>每一步的预测都只依赖它前面的东西</strong>。给定一串 token $x=(x_1,\dots,x_T)$，模型把整串的联合概率拆成条件概率的连乘：</p>
+
+$$
+P_\theta(x) = \prod_{t=1}^{T} P_\theta(x_t \mid x_1,\dots,x_{t-1}).
+$$
+
+<p>训练目标是让训练数据在当前模型下的似然最大，等价于最小化<strong>负对数似然（negative log-likelihood, NLL）</strong>：</p>
+
+$$
+\mathcal{L}_{\text{LM}}(\theta) = -\,\E_{x\sim\mathcal{D}}\left[\sum_{t=1}^{T}\log P_\theta(x_t\mid x_{&lt;t})\right].
+$$
+
+<p>实现上这就是逐位置的<strong>交叉熵损失</strong>：把该位置预测出的整个词表分布，和「真实的下一个 token」这个 one-hot 标签比较。因为标签是 one-hot，词表上的求和塌缩成一项，交叉熵就退化成 $-\log P_\theta(x_t\mid x_{&lt;t})$ 本身。<strong>「预测下一个 token」就是监督学习，标签只不过是序列里的下一个字。</strong></p>
+
+<h3>从隐状态到 token：LM head、logits、softmax</h3>
+
+<p>现代语言模型（ChatGPT、Claude、Gemini）几乎全部是 <strong>decoder-only Transformer</strong>，核心机制是<strong>自注意力（self-attention）</strong>：每个位置只能注意到自己和它之前的位置，这个「因果掩码」正是自回归性质的物理实现。Transformer 主干对每个 token 输出一个<strong>隐状态（hidden state）</strong>向量，然后：</p>
+
+<ul>
+<li><strong>LM head</strong>：一个线性投影，把隐藏维度映射回<strong>词表维度</strong>（tokenizer 空间），输出 <strong>logits</strong>——词表上每个 token 一个未归一化的分数。</li>
+<li><strong>softmax</strong>：把 logits 归一化成下一个 token 的概率分布，$P_\theta(x_t\mid x_{&lt;t}) = \softmax(z^{(t)})_{x_t}$。</li>
+<li><strong>采样 / argmax</strong>：从这个分布里取出实际生成的 token。</li>
+</ul>
+
+<p>「同一个主干、换一个 head」是本书反复出现的模式。<a href="ch05.html">第 5 章</a>训奖励模型时，做法就是把 LM head 换成一个输出<strong>单个标量</strong>的线性头；PPO 的价值模型是同样的套路。<strong>换 head、换目标，主干不动</strong>——这是理解奖励模型架构最省事的一句话。</p>
+
+<div class="box tip">
+<span class="box-title">为什么全书都在算 log-prob 而不是 prob</span>
+<p>两个理由，都很实际。<strong>数值稳定性</strong>：几百个小于 1 的概率连乘会直接下溢成 0，取对数后连乘变成求和，量级从 $10^{-200}$ 变成 $-460$。<strong>可导性</strong>：求和比连乘好求导得多。所以从 SFT 的交叉熵、到 DPO 的 $\log\frac{\pi_\theta}{\pi_{\text{ref}}}$、到 PPO 的重要性采样比 $\exp(\log\pi_\theta - \log\pi_{\theta_{\text{old}}})$，代码里流动的永远是 log-prob。你在后训练代码里看到的 <code>logsumexp</code>、<code>log_softmax</code>、<code>logsigmoid</code>，全是同一个动机。</p>
+</div>
+
+<h3>一条训练样本的张量解剖</h3>
+
+<p>后训练代码里最常见的静默 bug 都出在下标错位上。把整条路径按形状写一遍，以后看任何实现都能对上号（$B$ = batch，$L$ = 序列长度，$V$ = 词表大小）：</p>
+
+<pre><code>input_ids                         # (B, L)      token ID，prompt + completion 拼在一起
+  -&gt; model(input_ids).logits      # (B, L, V)   每个位置一个词表打分向量
+  -&gt; logits[:, :-1, :]            # (B, L-1, V) 丢掉最后一位：它没有"下一个 token"可预测
+  -&gt; labels = input_ids[:, 1:]    # (B, L-1)    错一位：位置 t 的 logits 预测 token t+1
+  -&gt; log_softmax + gather         # (B, L-1)    读出每个"真实下一个 token"的 log 概率
+  -&gt; (* completion_mask).sum(-1)  # (B,)        每条序列一个 log pi(y|x)
+</code></pre>
+
+<p><strong>那个「错一位」就是自回归本身。</strong> 而最后一步乘的 <code>completion_mask</code> 是后训练区别于预训练的地方：预训练每个 token 都进 loss，SFT 之后只有<strong>回复部分</strong>的 token 进 loss，prompt 只负责做条件。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区：三种 mask 别搞混</span>
+<p><strong>因果 mask</strong>（$(L,L)$ 下三角）内置在注意力里，是自回归性质本身，你不会碰它；<strong>padding mask</strong>（$(B,L)$）让注意力忽略补齐用的 token，通常由 tokenizer 给；<strong>completion mask</strong>（$(B,L)$）才是你天天写、也天天写错的那个。写错的后果：把 prompt 算进 loss，梯度浪费在你无法改变的输入上，模型学着「复述提问」；把 padding 算进 loss，直接在噪声上训练。最隐蔽的是<strong>忘了把 mask 也跟着错一位</strong>（<code>mask[:, 1:]</code>）——指标看着正常，效果就是差一点点，极难查。</p>
+</div>
+</section>
+
+<section>
+<h2>2. 符号表 · 语言模型与文本</h2>
+
+<p>这一组是「输入输出」层面的符号：文本、token、张量维度。它们在<a href="ch03.html">第 3 章</a>被统一定下来，之后十四章不变。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>记号</th><th>中文名</th><th>英文名</th><th>含义、形状与量纲</th><th>首次出现</th></tr></thead>
+<tbody>
+<tr><td>$x$</td><td>提示词</td><td>prompt</td><td>模型的输入文本。是一段 token 序列；从 prompt 数据集 $\mathcal{D}$ 里采样得到。RL 视角下它是「初始状态」</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$y$</td><td>回复 / 补全</td><td>completion, response</td><td>模型针对 $x$ 生成的输出文本，token 序列，长度记作 $|y|$。常写成 $y\mid x$ 强调它是条件生成的，奖励与概率也随之写成 $r(y\mid x)$、$P(y\mid x)$</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$y_t$</td><td>第 $t$ 个 token</td><td>token at step $t$</td><td>标量（词表索引，整数 $\in[0,|\mathcal{V}|)$）。在 RL 映射里它就是动作 $a_t$</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$y_{&lt;t}$</td><td>前缀</td><td>prefix</td><td>第 $t$ 个 token 之前的所有 token。与 $x$ 拼起来构成状态 $s_t=(x,y_{&lt;t})$</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$y^\star$</td><td>示范回复</td><td>demonstration, reference completion</td><td>SFT 数据里给定的目标回复，人写的或强模型生成的。<strong>不是模型自己采样出来的</strong>——这一点决定了 SFT 的全部性质</td><td><a href="ch04.html">第 4 章</a></td></tr>
+<tr><td>$\mathcal{V}$</td><td>词表</td><td>vocabulary</td><td>tokenizer 的全部 token 集合，$|\mathcal{V}|\sim 10^5$（现代模型 32K–256K）。RL 视角下就是动作空间 $\mathcal{A}$</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$\mathcal{D}$</td><td>数据集</td><td>dataset</td><td>训练数据的分布。用下标区分用途：$\mathcal{D}_{\text{SFT}}$（指令数据）、$\mathcal{D}_{\text{pref}}$（偏好对）、$\mathcal{D}_{\text{prompt}}$（只有 prompt，用于 RL 采样）</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$z$, $z^{(t)}$</td><td>logits</td><td>logits</td><td>LM head 输出的未归一化打分，形状 $(V,)$（单位置）或 $(B,L,V)$（整个 batch）。无量纲，只有<strong>相对差</strong>有意义（整体加常数不改变 softmax）</td><td>本附录第 1 节</td></tr>
+<tr><td>$\softmax(z)$</td><td>softmax</td><td>softmax</td><td>$\softmax(z)_i = e^{z_i}/\sum_j e^{z_j}$，把 logits 变成词表上的概率分布，形状不变</td><td>本附录第 1 节</td></tr>
+<tr><td>$\log\pi_\theta(y\mid x)$</td><td>序列对数概率</td><td>sequence log-prob</td><td>$=\sum_t\log\pi_\theta(y_t\mid x,y_{&lt;t})$，形状 $(B,)$。<strong>典型值是几十到几百的负数</strong>，长度越长越负——这正是偏好优化里长度归一化反复出现的原因</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$B, L, V$</td><td>批大小 / 序列长度 / 词表大小</td><td>batch, length, vocab</td><td>整数。代码里张量维度的统一约定，全书的 shape 注释都按这三个字母写</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$T$（温度）</td><td>采样温度</td><td>temperature</td><td>$\softmax(z/T)$ 里的除数。$T\to 0$ 趋近贪心，$T&gt;1$ 更发散。RL 训练时的采样温度会直接改变 rollout 分布，<strong>必须和算 log-prob 时用的温度一致</strong>，否则重要性采样比是错的</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>—</td><td>对话模板</td><td>chat template</td><td>把多轮消息（<code>role</code> + <code>content</code>）序列化成一串 token 的规则，含特殊 token（如 <code>&lt;|im_start|&gt;</code>）与生成起始标记。<strong>训练和推理必须用完全相同的模板</strong>，不然模型看到的分布对不上</td><td><a href="ch04.html">第 4 章</a></td></tr>
+<tr><td>—</td><td>rollout / 生成</td><td>rollout, generation</td><td>用当前策略对一批 prompt 实际采样出回复的过程，也指采出来的这批数据。RL 训练里 rollout 通常占 60%–80% 的墙钟时间，因此有 vLLM/SGLang 这类推理引擎与异步 RL 系统</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>—</td><td>completion mask</td><td>completion / loss mask</td><td>$(B,L)$ 的 0/1 张量，1 表示该位置是回复 token、要计入 loss。所有序列级量（log-prob、KL、优势）都要先乘它再求和</td><td><a href="ch04.html">第 4 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+<p>$T$ 这个字母在本书里被<strong>两个</strong>完全不同的东西占用：RL 章节里 $T$ 是<strong>时间步上限</strong>（轨迹长度 / horizon），采样章节里 $T$ 是<strong>温度</strong>。原书沿用了两个领域各自的惯例，没有统一。判断方法很简单：看它出现在 $\sum_{t=0}^{T}$ 里还是出现在 $\softmax(\cdot/T)$ 里。本页的第 3 节表里 $T$ 一律指 horizon。</p>
+</div>
+</section>
+
+<section>
+<h2>3. 符号表 · 强化学习基础</h2>
+
+<p>强化学习的标准问题形式是<strong>马尔可夫决策过程（Markov Decision Process, MDP）</strong>，一个五元组 $(\mathcal{S},\mathcal{A},P,r,\gamma)$。下表左半边是通用 RL 定义，右半边是它在语言模型里退化成什么——<strong>「退化成什么」这一列比定义本身更重要</strong>，因为 RLHF 的算法设计几乎全部由这些退化决定。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>记号</th><th>中文名</th><th>英文名</th><th>含义、形状与量纲</th><th>在语言模型里是什么</th><th>首次出现</th></tr></thead>
+<tbody>
+<tr><td>$s_t\in\mathcal{S}$</td><td>状态</td><td>state</td><td>环境当前的完整配置</td><td>$(x,y_{&lt;t})$，即 prompt 加已生成前缀。状态空间随长度指数增长</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$a_t\in\mathcal{A}$</td><td>动作</td><td>action</td><td>智能体这一步做的决策</td><td>下一个 token $y_t$。动作空间 $=\mathcal{V}$，离散、$10^5$ 量级</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$P(s_{t+1}\mid s_t,a_t)$</td><td>转移动力学</td><td>transition dynamics</td><td>环境的性质，智能体改不了</td><td><strong>确定性</strong>：把 token 拼到末尾。这条退化是 RLHF 一切简化的源头</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$r$, $r_t$</td><td>奖励</td><td>reward</td><td>标量，表示这一步（或这条轨迹）有多好</td><td>通常<strong>只在最后一个 token 处发放一次</strong>：奖励模型打分或验证器的 0/1</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$\gamma$</td><td>折扣因子</td><td>discount factor</td><td>标量 $\in[0,1]$，未来奖励的衰减率；$\gamma&lt;1$ 保证无限时长求和收敛</td><td><strong>通常取 $\gamma=1$（不折扣）</strong>。回复级奖励下打折会人为惩罚靠后的 token</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$\pi$, $\pi_\theta(a\mid s)$</td><td>策略 / 策略模型</td><td>policy</td><td>从状态到<strong>动作分布</strong>的映射——注意是条件分布不是函数值，这个随机性就是探索的来源</td><td>语言模型本身：$\pi_\theta(y\mid x)=\prod_t\pi_\theta(y_t\mid x,y_{&lt;t})$</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$\theta$</td><td>策略参数</td><td>policy parameters</td><td>被优化的那组权重。梯度<strong>永远</strong>写作 $\nabla_\theta$</td><td>正在训练的模型的全部权重（$10^9$–$10^{12}$ 量级）</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$\tau$</td><td>轨迹</td><td>trajectory</td><td>$\tau=(s_0,a_0,r_0,\dots,s_T,a_T,r_T)$，一次完整交互</td><td>一次 rollout：一条 prompt + 一条完整回复</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$p_\pi(\tau)$</td><td>轨迹分布</td><td>trajectory distribution</td><td>$\rho_0(s_0)\prod_t\pi(a_t\mid s_t)P(s_{t+1}\mid s_t,a_t)$</td><td>动力学项恒为 1，只剩 $\pi_\theta(y\mid x)$。<strong>序列概率因此可以精确计算</strong>，这是 KL 惩罚、重要性采样比、DPO 的共同前提</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$G_t$</td><td>回报</td><td>return</td><td>$\sum_{k\ge 0}\gamma^k r_{t+k}$，从 $t$ 起的折扣奖励之和。标量</td><td>$\gamma=1$ 且只有终止奖励时，$G_t = r$ 对所有 $t$ 相同</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$J(\theta)$, $J(\pi_\theta)$</td><td>期望回报（目标函数）</td><td>expected return, objective</td><td>$\E_{\tau\sim p_{\pi_\theta}}\big[\sum_t\gamma^t r_t\big]$，标量。被<strong>最大化</strong>的量</td><td>$\E_{x\sim\mathcal{D},\,y\sim\pi_\theta(\cdot\mid x)}[r_\phi(x,y)]$</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$V^\pi(s)$</td><td>值函数 / 价值函数</td><td>value function</td><td>$\E\big[\sum_t\gamma^t r_t\mid s_0=s\big]$。「站在 $s$，按 $\pi$ 走下去平均能拿多少分」。标量，量纲同奖励</td><td>PPO 里由一个独立的<strong>价值模型</strong>估计（又一个 head）；GRPO/RLOO 直接不要它</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$Q^\pi(s,a)$</td><td>Q 函数 / 动作值函数</td><td>Q-function, action-value</td><td>$\E\big[\sum_t\gamma^t r_t\mid s_0=s,a_0=a\big]$。「先强行做 $a$，再按 $\pi$ 走」</td><td>很少显式使用——动作空间是整个词表，逐动作估值不现实</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$A^\pi(s,a)$</td><td>优势函数</td><td>advantage function</td><td>$Q^\pi(s,a)-V^\pi(s)$。<strong>相对量</strong>：正=优于平均，负=劣于平均。策略梯度的乘子</td><td>bandit 视角下常直接取 $r-b$（$b$ 是某种基线），见第 4 节</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$[\,\cdot\,]^{\pi}$, $d_\pi$</td><td>策略条件量</td><td>policy-conditioned values</td><td>上标 $\pi$ 不是装饰：$V,Q,A$ 全都依赖具体策略，<strong>策略一更新它们就失效</strong>。$d_\pi$ 指该策略诱导的状态分布</td><td>这就是 PPO 的价值模型永远在「追赶」策略的原因</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$\nabla_\theta J(\theta)$</td><td>策略梯度</td><td>policy gradient</td><td>$\E\big[\nabla_\theta\log\pi_\theta(a\mid s)\,A(s,a)\big]$，形状同 $\theta$。<strong>不需要知道环境动力学</strong>——动力学项在取 log 后被梯度消掉</td><td>逐 token 的 $\nabla_\theta\log\pi_\theta(y_t\mid x,y_{&lt;t})$ 乘上该 token 的优势</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$\rho_t(\theta)$</td><td>重要性采样比</td><td>importance sampling ratio</td><td>$\pi_\theta(a_t\mid s_t)/\pi_{\theta_{\text{old}}}(a_t\mid s_t)$，形状 $(B,L)$，无量纲。$=1$ 表示完全 on-policy</td><td>代码里是 <code>exp(logp - logp_old)</code>；跑飞时会看到它远离 1</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$\varepsilon$</td><td>裁剪范围</td><td>clip range</td><td>PPO 把 $\rho_t$ 裁到 $[1-\varepsilon,1+\varepsilon]$。典型 $0.1$–$0.2$，无量纲</td><td>裁剪的作用是「这个方向已经走够了就不再给梯度」</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$\lambda$</td><td>GAE 混合参数</td><td>GAE lambda</td><td>$\hat A_t^{\text{GAE}}=\sum_l(\gamma\lambda)^l\delta^V_{t+l}$ 里的几何权重，典型 $0.95$。$\lambda\to0$ 偏差大方差小，$\lambda\to1$ 反之</td><td>只在带价值模型的 PPO 里出现；GRPO 系没有这个超参</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$\delta_t^V$</td><td>TD 残差</td><td>TD residual</td><td>$r_t+\gamma V(s_{t+1})-V(s_t)$，标量。单步优势的最粗估计</td><td>终止奖励下，除最后一步外 $r_t=0$，$\delta_t$ 全靠价值模型的差分</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$G$ / $k$</td><td>组大小</td><td>group size</td><td>GRPO / RLOO 里对<strong>同一个 prompt</strong> 采样的回复条数，典型 $4$–$64$。整数</td><td>组内均值当基线，$k$ 越大基线越准、算力越贵</td><td><a href="ch06.html">第 6 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box key">
+<span class="box-title">一句话记住整张表</span>
+<p>RLHF 里的 MDP 被抽空了三样东西：<strong>奖励函数换成了学出来的模型</strong>、<strong>转移是确定性的（没有真正的环境）</strong>、<strong>奖励只在末尾发放且不折扣</strong>。结果是问题结构更接近 <strong>contextual bandit（上下文老虎机）</strong>而不是多步 MDP。这解释了为什么「丢掉价值模型、用一组样本的均值当基线」的 GRPO/RLOO 在语言模型上工作得很好，而同样的做法在 CartPole 上会失败——那里的多步信用分配是真问题，这里不是。</p>
+</div>
+</section>
+
+<section>
+<h2>4. 展开：优势函数，以及「减基线」这件事</h2>
+
+<p>优势函数是全书出现频率最高、也最容易被当成黑盒的量。它的定义只有一行：</p>
+
+$$
+A^\pi(s,a) = Q^\pi(s,a) - V^\pi(s),
+$$
+
+<p>读作：<strong>「在状态 $s$ 做动作 $a$，比『按 $\pi$ 的平均水平随便做点什么』好多少」</strong>。注意它是一个<strong>相对量</strong>，量纲和奖励一样，但零点被移到了「当前策略的平均表现」上。</p>
+
+<h3>为什么不能直接用奖励</h3>
+
+<p>策略梯度的形式是 $\E[\nabla_\theta\log\pi_\theta(a\mid s)\cdot(\text{某个标量})]$。若那个标量直接取奖励 $r$，会出问题：假设某环境每步固定给 $+100$ 分，所有动作的乘子都是大正数，梯度会把<strong>所有</strong>动作的概率都往上推。但概率必须归一化，推不上去的部分互相抵消，剩下的全是噪声——<strong>信号被一个巨大的公共偏移淹没了</strong>。</p>
+
+<p>减去一个只依赖状态、不依赖动作的<strong>基线（baseline）$b(s)$</strong> 之后，乘子变成「比平均好还是比平均差」，方差大幅下降。而且这个减法是<strong>免费</strong>的——它不引入偏差：</p>
+
+$$
+\E_{a\sim\pi_\theta(\cdot\mid s)}\big[\nabla_\theta\log\pi_\theta(a\mid s)\,b(s)\big]
+= b(s)\,\nabla_\theta\!\!\sum_{a}\pi_\theta(a\mid s) = b(s)\,\nabla_\theta 1 = 0.
+$$
+
+<p>关键在于 $b(s)$ 与 $a$ 无关，可提到求和号外，而概率对所有动作求和恒为 1，梯度为 0。<strong>任何不依赖动作的基线都不改变梯度的期望，只改变方差。</strong> 方差最小的那个基线大致就是 $V^\pi(s)$，于是「奖励减基线」自然长成了优势函数。</p>
+
+<h3>四种在 RLHF 里真实使用的优势估计</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>估计方式</th><th>公式</th><th>基线是什么</th><th>代价</th><th>出处</th></tr></thead>
+<tbody>
+<tr><td><strong>纯 REINFORCE</strong></td><td>$\hat A = r$</td><td>无</td><td>零额外成本，方差最大</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td><strong>移动平均基线</strong></td><td>$\hat A = r-\bar r$</td><td>历史奖励的滑动均值，标量</td><td>几乎为零；对 prompt 难度差异无能为力</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td><strong>RLOO</strong>（留一法）</td><td>$\hat A_i = r_i - \frac{1}{k-1}\sum_{j\ne i} r_j$</td><td>同一 prompt 下<strong>其它</strong> $k-1$ 条样本的均值</td><td>每 prompt 采 $k$ 条，无偏（留一避免了自相关）</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td><strong>GRPO</strong>（组内标准化）</td><td>$\hat A_i = \frac{r_i-\mathrm{mean}(\mathbf{r})}{\mathrm{std}(\mathbf{r})}$</td><td>同一 prompt 下<strong>包含自己</strong>的组均值，再除标准差</td><td>同上；除以 std 引入了偏差，但工程上很稳</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td><strong>GAE</strong>（PPO 用）</td><td>$\hat A_t=\sum_l(\gamma\lambda)^l\delta^V_{t+l}$</td><td>学出来的价值模型 $V_\psi(s_t)$</td><td>多训一个和策略同规模的模型，显存翻倍</td><td><a href="ch06.html">第 6 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box tip">
+<span class="box-title">直觉：RLOO 和 GRPO 只是把基线换了个来源</span>
+<p>PPO 用一个<strong>学出来的模型</strong>去猜「这个 prompt 平均能得多少分」；GRPO 干脆<strong>直接采八条样本取实测均值</strong>。后者在语言模型上够用，正是因为第 3 节那个退化：奖励只在末尾发一次、转移确定，「每个中间状态的价值」本身就没什么信息量——同一 prompt 下所有 token 共享同一个优势值。既然如此，何必花一倍显存去学一个几乎处处相等的函数？<strong>把价值模型换成组内均值，省下的显存全部拿去加大 batch，这是 GRPO 真正的红利。</strong></p>
+</div>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+<p><strong>「组内标准化 = 更好的优势估计」——不一定。</strong> 除以组内标准差会让「8 条全对」和「8 条全错」的优势都变成 0（分子为零），梯度消失；这本身是对的，这类 prompt 确实没有学习信号。但它同时会<strong>放大接近全对/全错的组的梯度</strong>（分母极小），带来不稳定，所以有些实现只减均值、不除标准差。<strong>看到 $\mathrm{std}$ 出现在分母上，先问一句「组内方差很小时会发生什么」。</strong></p>
+</div>
+
+<h3>一个尺寸提醒</h3>
+
+<p>优势在代码里有两种形状：<strong>序列级</strong> $(B,)$，每条回复一个数（GRPO/RLOO 的原生形态，用时要广播到每个 token）；<strong>token 级</strong> $(B,L)$，每个 token 一个数（GAE 的原生形态）。广播之后，一条 500 token 的回复会贡献 500 份相同的梯度，一条 50 token 的只贡献 50 份。<strong>损失怎么归一化（按 token 数、按序列数、还是按固定常数）因此会直接改变长度偏好</strong>——<a href="ch06.html">第 6 章</a>第 9 节专门讲了这三种聚合方式，这是 2025 年 RL 实现里争论最多的细节之一。</p>
+</section>
+
+<section>
+<h2>5. 符号表 · 概率与信息论</h2>
+
+<p>这一组符号数量最少，但被引用得最频繁。KL 散度是对齐领域的<strong>中心对象</strong>：RLHF 的惩罚项是它、DPO 的推导起点是它、SFT 和 RL 的行为差异也要用它的方向来解释。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>记号</th><th>中文名</th><th>英文名</th><th>含义、量纲与性质</th><th>首次出现</th></tr></thead>
+<tbody>
+<tr><td>$\mathcal{D}_{\text{KL}}(P\|Q)$</td><td>KL 散度</td><td>Kullback–Leibler divergence</td><td>$\sum_{x}P(x)\log\frac{P(x)}{Q(x)}$，标量，单位是 <strong>nat</strong>（用 $\ln$）或 <strong>bit</strong>（用 $\log_2$）。<strong>非负</strong>，且仅当 $P=Q$ 时为 0；<strong>不对称</strong>，$\mathcal{D}_{\text{KL}}(P\|Q)\ne\mathcal{D}_{\text{KL}}(Q\|P)$。注意期望是对<strong>左边</strong>那个分布取的</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$H(p)$</td><td>熵</td><td>entropy</td><td>$-\sum_i p_i\log p_i$，标量，非负。分布的不确定性：均匀分布高、尖峰分布低。RL 训练里熵塌缩（entropy collapse）是模型停止探索的信号，常作为监控指标</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$H(p,q)$</td><td>交叉熵</td><td>cross-entropy</td><td>$-\sum_i p_i\log q_i$。「用为 $q$ 设计的编码去编码来自 $p$ 的样本」的平均代价。语言模型的训练损失就是它</td><td>本附录第 1 节</td></tr>
+<tr><td>$\sigma(z)$</td><td>sigmoid / 逻辑函数</td><td>sigmoid, logistic</td><td>$1/(1+e^{-z})$，把实数压到 $(0,1)$。把<strong>分数差</strong>转成二元概率。$-\log\sigma(\cdot)$ 就是二元负对数似然</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>$\succ$</td><td>偏好关系</td><td>preference relation</td><td>$y_c\succ y_r$ 读作「$y_c$ 优于 $y_r$」。奖励模型预测的是这个关系的概率 $P(y_c\succ y_r\mid x)$</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>$\rho$（比值）</td><td>概率比</td><td>probability ratio</td><td>两个分布在同一样本上的概率之比，无量纲。KL 估计器里取 $\rho=\pi_{\text{ref}}/\pi_\theta$，PPO 里取 $\pi_\theta/\pi_{\theta_{\text{old}}}$。<strong>看到 $\rho$ 先确认分子分母是谁</strong></td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$k_1,k_2,k_3$</td><td>KL 估计器</td><td>KL estimators</td><td>用采样近似 KL 的三种方式，见第 6 节。逐 token 标量，形状 $(B,L)$</td><td><a href="ch15.html">第 15 章</a></td></tr>
+<tr><td>$Z(x)$</td><td>配分函数</td><td>partition function</td><td>$\sum_y\pi_{\text{ref}}(y\mid x)\exp(r(x,y)/\beta)$，归一化常数。<strong>无法计算</strong>（要对所有可能的回复求和）——DPO 的全部精妙之处就在于它在相除时被消掉了</td><td><a href="ch08.html">第 8 章</a></td></tr>
+<tr><td>$\E_{y\sim p}[\cdot]$</td><td>期望</td><td>expectation</td><td>下标写明<strong>对谁取期望、从哪个分布采样</strong>。这不是形式主义：$\E_{y\sim\pi_\theta}$ 要求现场生成（贵），$\E_{y\sim\mathcal{D}}$ 从固定数据集读（便宜）</td><td><a href="ch03.html">第 3 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>一个恒等式，把三个量串起来</h3>
+
+$$
+H(p,q) = H(p) + \mathcal{D}_{\text{KL}}(p\,\|\,q).
+$$
+
+<p>「用错误分布 $q$ 编码来自 $p$ 的样本」的总代价 = 不可压缩的固有代价 $H(p)$ + 用错分布多付的<strong>额外</strong>代价 KL。两个推论直接解释了本书两处关键设计：</p>
+
+<ul>
+<li><strong>最小化交叉熵就是最小化到真实分布的 KL</strong>，因为 $H(p)$ 由数据决定、与参数无关。语言模型训练时标签是 one-hot，$H(p)=0$，于是<strong>交叉熵 = KL = NLL 三者完全相等</strong>。</li>
+<li>RLHF 里的 KL 则是<strong>被主动加上去的</strong>：不是为了拟合谁，而是为了把策略拴在参考模型附近。同一个数学对象，一个是目标，一个是约束。</li>
+</ul>
+
+<h3>重要性采样：为什么可以用旧数据算新梯度</h3>
+
+<p>策略梯度要求 $\E_{y\sim\pi_\theta}[\cdot]$——期望对<strong>当前</strong>策略取。但每更新一次参数就重新采样一遍太贵了，于是有了<strong>重要性采样（importance sampling）</strong>这个恒等式：</p>
+
+$$
+\E_{y\sim p}\big[f(y)\big] = \E_{y\sim q}\left[\frac{p(y)}{q(y)}f(y)\right].
+$$
+
+<p>只要 $q$ 在 $p$ 的支撑集上处处非零，就可以<strong>用 $q$ 采的样本估计 $p$ 下的期望</strong>，代价是每个样本要乘一个修正权重 $p/q$。PPO 就是这么做的：用 $\pi_{\theta_{\text{old}}}$ 采一批 rollout，然后做好几步梯度更新，每步都用 $\rho_t=\pi_\theta/\pi_{\theta_{\text{old}}}$ 修正。</p>
+
+<div class="box warn">
+<span class="box-title">注意：修正权重的方差会爆炸</span>
+<p>重要性采样在理论上无偏，但当 $p$ 和 $q$ 差得远时，$p/q$ 的方差可以任意大——少数几个样本拿到巨大权重，估计变得完全不可靠。这就是 PPO 必须 clip、异步 RL 必须做截断重要性采样（truncated IS）的原因。<strong>「$\rho$ 离 1 有多远」是判断一批数据还能不能用的核心指标</strong>：日志里 <code>ratio</code> 的均值和最大值应该是你最先看的两条曲线之一。</p>
+</div>
+</section>
+
+<section>
+<h2>6. 展开：KL 的三种估计器 $k_1$、$k_2$、$k_3$</h2>
+
+<p>KL 的定义要对<strong>整个词表空间的所有序列</strong>求和，显然算不了。但 KL 本身是一个<strong>期望</strong>，凡是期望都可以用蒙特卡洛采样近似：</p>
+
+$$
+\mathcal{D}_{\text{KL}}(\pi_\theta\,\|\,\pi_{\text{ref}})
+= \E_{y\sim\pi_\theta}\left[\log\frac{\pi_\theta(y)}{\pi_{\text{ref}}(y)}\right]
+\approx \frac{1}{N}\sum_{i=1}^{N}\log\frac{\pi_\theta(y_i)}{\pi_{\text{ref}}(y_i)}.
+$$
+
+<p>被求平均的东西，就是<strong>你手上已经有的每条 rollout 上的 log 概率比</strong>——不需要额外采样，这也正是 RLHF 标准写法用 $\mathcal{D}_{\text{KL}}(\pi_\theta\|\pi_{\text{ref}})$ 而不是反过来的工程原因（期望对 $\pi_\theta$ 取，而 rollout 恰好来自 $\pi_\theta$）。</p>
+
+<p>令 $\rho = \pi_{\text{ref}}/\pi_\theta$（<strong>注意：参考模型在分子上</strong>），三种估计器是：</p>
+
+$$
+k_1 = -\log\rho,\qquad
+k_2 = \tfrac{1}{2}(\log\rho)^2,\qquad
+k_3 = (\rho - 1) - \log\rho.
+$$
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>估计器</th><th>是否无偏</th><th>是否恒 $\ge 0$</th><th>方差</th><th>典型用途</th></tr></thead>
+<tbody>
+<tr><td>$k_1 = -\log\rho$</td><td><strong>无偏</strong></td><td>否，单样本可为负</td><td>很大（可达真值的 8 倍以上）</td><td>教科书写法；老代码库；只用于日志</td></tr>
+<tr><td>$k_2 = \tfrac12(\log\rho)^2$</td><td>有偏（两分布接近时偏差极小）</td><td><strong>是</strong></td><td>小，比 $k_1$ 低一个数量级</td><td>少数实现；理论上是 KL 的二阶近似</td></tr>
+<tr><td>$k_3 = (\rho-1)-\log\rho$</td><td><strong>无偏</strong></td><td><strong>是（逐 token 非负）</strong></td><td>小，与 $k_2$ 相当</td><td><strong>当前开源实现的默认</strong>（配置里的 <code>kl_estimator: kl3</code>）</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>为什么 $k_1$ 不够用</h3>
+
+<p>$k_1$ 按定义就是无偏的：$\E_{\pi_\theta}[-\log\rho]=\E[\log\frac{\pi_\theta}{\pi_{\text{ref}}}]=\mathcal{D}_{\text{KL}}$，一行推完。问题在于<strong>单个样本可以是负数</strong>——某个 token 上策略恰好比参考模型更不自信，$\log\rho$ 就是正的，$k_1$ 就是负的。一个数学上恒非负的量，它的估计值却在 0 附近来回穿越，意味着优化器有时会因为「离参考模型更远」而<em>获得奖励</em>。这在梯度上是纯噪声，训练曲线上表现为 KL 在 0 附近剧烈震荡。</p>
+
+<div class="box math">
+<span class="box-title">推导：$k_3$ 为什么既无偏又非负</span>
+<p><strong>无偏性。</strong> 注意 $\E_{y\sim\pi_\theta}[\rho] = \sum_y \pi_\theta(y)\frac{\pi_{\text{ref}}(y)}{\pi_\theta(y)} = \sum_y\pi_{\text{ref}}(y) = 1$。于是</p>
+
+$$
+\E[k_3] = \underbrace{\E[\rho - 1]}_{=1-1=0} + \E[-\log\rho] = \mathcal{D}_{\text{KL}}(\pi_\theta\|\pi_{\text{ref}}).
+$$
+
+<p>也就是说 $k_3$ 就是 $k_1$ 加上一个<strong>期望为零的控制变量（control variate）</strong> $\rho-1$。这是方差缩减的标准技巧：加一个不改变期望、但与被估量负相关的项，把噪声抵消掉。</p>
+
+<p><strong>非负性。</strong> 对任意 $\rho&gt;0$ 都有 $\log\rho\le\rho-1$（$\log$ 是凹函数，$y=\rho-1$ 是它在 $\rho=1$ 处的切线）。移项即得 $k_3\ge0$，等号仅在 $\rho=1$ 时成立。<strong>这是逐 token 成立的，不只是期望成立</strong>——所以你可以放心地 <code>assert (kl &gt;= -1e-6).all()</code>。</p>
+</div>
+
+<pre><code># 改写自 _src/code/policy_gradients/loss.py
+def approx_kl(logp, logp_ref, mask, estimator="k3"):
+    """logp, logp_ref, mask: (B, L) —— 逐 token 的 log 概率与 completion mask"""
+    log_rho = logp_ref - logp                    # = log(pi_ref / pi_theta)
+    if estimator == "k1":                        # 无偏，高方差，可为负
+        kl = -log_rho
+    elif estimator == "k2":                      # 有偏，低方差，恒 &gt;= 0
+        kl = 0.5 * log_rho.pow(2)
+    elif estimator == "k3":                      # 无偏 + 恒 &gt;= 0（默认）
+        kl = log_rho.exp() - 1 - log_rho
+    else:
+        raise ValueError(estimator)
+    return (kl * mask).sum(-1)                   # (B,) —— 每条序列一个 KL
+</code></pre>
+
+<div class="box pitfall">
+<span class="box-title">三个实现陷阱</span>
+<ul>
+<li><strong>$\rho$ 的方向反了。</strong> $k_3$ 里参考模型在<strong>分子</strong>上：<code>log_rho = logp_ref - logp</code>。写反了公式仍然能跑、数值也是正的，但估的是反向 KL，$\beta$ 的调参直觉全部失效。写完加一句 assert 检查非负性，符号反了会立刻炸。</li>
+<li><strong><code>exp</code> 会溢出。</strong> 当策略跑飞、$\log\rho$ 变成很大的正数时，$k_3$ 里的 <code>exp</code> 先给出 <code>inf</code>，然后 loss 变 <code>nan</code>。这其实是个有用的警报器——比训练悄悄退化好得多。</li>
+<li><strong>忘了乘 mask。</strong> 把 prompt 部分的 KL 也算进去，等于在惩罚模型「对自己的输入更自信」，完全没有意义，而且 prompt 通常比回复长，这一项会主导数值。</li>
+</ul>
+</div>
+
+<p>KL 项还有第二个自由度：<strong>加在奖励里（$\tilde r = r-\beta k_3$）还是加在损失里（$\mathcal{L}=\mathcal{L}_{\text{PG}}+\beta k_3$）</strong>。前者要经过优势估计、白化等一系列处理，效果被稀释；后者直接、可控。<a href="ch15.html">第 15 章</a>把两条路径的梯度都展开算了一遍，结论是现代实现基本都选后者。</p>
+</section>
+
+<section>
+<h2>7. 符号表 · RLHF 专有</h2>
+
+<p>这一组是本书真正的主场：它们在通用 RL 或 NLP 文献里都不存在，是 RLHF 为了「用人类偏好训模型」发明出来的。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>记号</th><th>中文名</th><th>英文名</th><th>含义、形状与量纲</th><th>训练时更新？</th><th>首次出现</th></tr></thead>
+<tbody>
+<tr><td>$r_\phi(x,y)$</td><td>奖励模型</td><td>reward model (RM)</td><td>输入 prompt + 完整回复，输出<strong>一个标量</strong>。$\phi$ 是它的参数（语言模型主干 + 标量头）。<strong>只有相对大小有意义</strong>——整体加常数不改变任何东西，所以「RM 打了 3.7 分」这句话本身没有信息</td><td>训 RM 时是；跑 RLHF 时否</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>$\pi_{\text{ref}}$</td><td>参考模型</td><td>reference model</td><td>一份<strong>冻结的权重快照</strong>，用来正则化优化。通常就是 RL 开始前的 SFT 检查点。只做前向，用于算 log-prob。显存上是一整份模型的开销（可用 LoRA 或定期重算规避）</td><td><strong>否</strong></td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>$\pi_{\theta_{\text{old}}}$</td><td>旧策略 / 行为策略</td><td>old policy, behavior policy</td><td>采出当前这批 rollout 的那个策略版本。与 $\pi_{\text{ref}}$ <strong>完全不同</strong>：$\pi_{\text{ref}}$ 整个训练不变，$\pi_{\theta_{\text{old}}}$ 每个 rollout 批次都在更新</td><td>随 rollout 周期同步</td><td><a href="ch06.html">第 6 章</a></td></tr>
+<tr><td>$\pi^\star$</td><td>最优策略</td><td>optimal policy</td><td>KL 正则目标的闭式解，$\pi^\star(y\mid x)=\frac{1}{Z(x)}\pi_{\text{ref}}(y\mid x)\exp\!\big(\tfrac{1}{\beta}r(x,y)\big)$。这是 DPO 推导的核心对象</td><td>—</td><td><a href="ch08.html">第 8 章</a></td></tr>
+<tr><td>$\beta$</td><td>KL 系数 / DPO 温度</td><td>KL coefficient</td><td><strong>两种含义</strong>：在 RL 目标里是 KL 惩罚的权重（典型 $0.01$–$0.1$，RLVR 常直接设 0）；在 DPO 损失里出现在 log 比值<em>内部</em>，是隐式奖励的温度（典型 $0.05$–$0.1$）。无量纲</td><td>否（超参）；有实现用自适应控制器</td><td><a href="ch03.html">第 3 章</a> / <a href="ch08.html">第 8 章</a></td></tr>
+<tr><td>$y_c$ / $y_w$</td><td>选中回复</td><td>chosen, winning completion</td><td>偏好对里被标注者选中的那条。token 序列。$w$ = winner，$c$ = chosen，两套记号在文献里混用</td><td>—</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>$y_r$ / $y_l$</td><td>落选回复</td><td>rejected, losing completion</td><td>偏好对里没被选中的那条。<strong>$r$ 这个下标和奖励 $r$ 撞车</strong>，所以本书正文优先用 $y_w/y_l$</td><td>—</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>$\hat r_\theta$</td><td>隐式奖励</td><td>implicit reward</td><td>$\beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$，标量。DPO 的核心洞察：<strong>策略和参考模型的 log 比值本身就是一个奖励模型</strong>，不需要单独训一个</td><td>随策略一起变</td><td><a href="ch08.html">第 8 章</a></td></tr>
+<tr><td>—</td><td>Bradley–Terry 模型</td><td>Bradley–Terry</td><td>$P(y_w\succ y_l\mid x)=\sigma\big(r(x,y_w)-r(x,y_l)\big)$。把「谁更好」这个二元标注转成可微损失的桥梁，1952 年的统计模型</td><td>—</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>$N$</td><td>候选数</td><td>number of samples</td><td>拒绝采样 / Best-of-N 里每个 prompt 采的候选条数，典型 $8$–$64$（Llama 2 用到 10–100）。整数。$N$ 越大隐含的 KL 代价越大（约 $\log N-\frac{N-1}{N}$）</td><td>—</td><td><a href="ch09.html">第 9 章</a></td></tr>
+<tr><td>—</td><td>验证器</td><td>verifier</td><td>一段<strong>程序</strong>（不是模型）判断答案对错，输出 0/1。RLVR 的奖励来源。不可被「说服」，但可被钻空子（格式作弊、改测试）</td><td>—</td><td><a href="ch07.html">第 7 章</a></td></tr>
+<tr><td>$\psi$</td><td>价值模型参数</td><td>value model parameters</td><td>PPO 里那个额外模型的权重。它拟合 $V^\pi$，损失是 MSE 到实测回报</td><td>是（与策略交替更新）</td><td><a href="ch06.html">第 6 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>三类模型，一张对照表</h3>
+
+<p>跑一次完整的 PPO 式 RLHF，显存里同时住着<strong>四份</strong>模型权重。这是理解 RLHF 工程成本最直接的一张表：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>模型</th><th>记号</th><th>作用</th><th>需要梯度？</th><th>GRPO/RLOO 下是否还需要</th></tr></thead>
+<tbody>
+<tr><td>策略</td><td>$\pi_\theta$</td><td>被训练的模型，生成 rollout</td><td><strong>是</strong></td><td>需要</td></tr>
+<tr><td>参考模型</td><td>$\pi_{\text{ref}}$</td><td>算 KL 惩罚的锚点</td><td>否，只前向</td><td>需要（除非 $\beta=0$，RLVR 常见）</td></tr>
+<tr><td>奖励模型</td><td>$r_\phi$</td><td>给回复打分</td><td>否，只前向</td><td>RLVR 下换成验证器，<strong>不需要</strong></td></tr>
+<tr><td>价值模型</td><td>$V_\psi$</td><td>估计基线，供 GAE 使用</td><td><strong>是</strong></td><td><strong>不需要</strong>——这是 GRPO 最大的省</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+<p>把这张表和「后训练算力重心持续向 RL 迁移」的趋势放在一起看，就明白为什么 2024–2025 年算法演化的主线是<strong>做减法</strong>：DPO 砍掉了奖励模型和采样（只剩策略 + 参考模型）；GRPO 砍掉了价值模型；RLVR 把奖励模型换成一段几十行的验证脚本，$\beta$ 常直接设 0 又砍掉了参考模型。<strong>剩下的算力全部喂给更大的 batch 和更长的训练</strong>。这不是理论上更优雅，是工程上更划算——而在一个「谁能多跑几倍 rollout 谁就赢」的阶段，划算就是优雅。</p>
+</div>
+</section>
+
+<section>
+<h2>8. 展开：on-policy 与 off-policy 的两套用法</h2>
+
+<p>这对词是全书<strong>最容易被误读</strong>的术语，原因很简单：RL 圈和偏好微调圈在用同一个词说不同的事，而且两边都不觉得自己需要说明。</p>
+
+<h3>严格 RL 意义</h3>
+
+<p>在 RL 文献里，<strong>on-policy 意味着数据<em>恰好</em>由当前这一版智能体产生</strong>。参数一更新，之前采的数据就不再是 on-policy 的了。按这个标准：REINFORCE 采一批、走<strong>一步</strong>梯度、丢掉数据——严格 on-policy；PPO 采一批走 $1$–$4$ 步梯度，<strong>第一步之后就不是了</strong>，所以它需要重要性采样比 $\rho_t$ 修正、需要 clip 限制修正幅度，常被叫做 near-on-policy；用几周前某个检查点采的数据训现在的模型——彻底 off-policy。</p>
+
+<h3>偏好微调意义</h3>
+
+<p>在偏好微调（尤其是「DPO 到底比 PPO 差在哪」这场辩论）里，on-policy 被<strong>放宽</strong>成：数据是不是由「这一版模型」生成的——比如做偏好微调之前的那个指令微调检查点。此语境下 off-policy 指的是<strong>由别的语言模型生成的数据</strong>，比如你从 HuggingFace 下载的、用 GPT-4 和 Llama-2 生成的偏好数据集。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>场景</th><th>严格 RL 判定</th><th>偏好微调圈的判定</th><th>实际影响</th></tr></thead>
+<tbody>
+<tr><td>REINFORCE，一批一步</td><td>on-policy</td><td>on-policy</td><td>方差大但无偏，理论最干净</td></tr>
+<tr><td>PPO，一批四步</td><td>near-on-policy</td><td>on-policy</td><td>必须做 IS 修正 + clip</td></tr>
+<tr><td>异步 RL，rollout 落后几步</td><td>off-policy</td><td>on-policy</td><td>需要截断 IS；落后越多越危险</td></tr>
+<tr><td>用当前 SFT 模型现采的偏好对做 DPO</td><td>off-policy（参数已更新）</td><td><strong>on-policy</strong></td><td>效果显著好于下载的数据集</td></tr>
+<tr><td>用公开偏好数据集做 DPO</td><td>off-policy</td><td>off-policy</td><td>分布不匹配，收益上限低</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>为什么这个区分值钱</h3>
+
+<p>因为它是「在线 RL vs 直接对齐算法」这场争论的<strong>真正焦点</strong>。表面上的问题是「PPO/GRPO 比 DPO 好吗」，但把两者的差异拆开会发现：DPO 用固定数据集，样本一次采好、之后策略怎么变都不再重采；在线 RL 每一轮都从<strong>当前策略</strong>重新采样，因此能持续获得「我现在最可能犯的错」的反馈。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<p><strong>真正的分水岭是数据是不是 on-policy，不是损失函数长什么样。</strong> 把 DPO 放进一个「每轮重新用当前策略采样、重新标注、再训一轮」的迭代循环里（iterative DPO / online DPO），它和在线 RL 的差距会大幅缩小。反过来，把 PPO 喂上固定的旧数据，它也会退化。<a href="ch08.html">第 8 章</a>第 9 节完整讨论了这一点，<a href="ch11.html">第 11 章</a>则从数据采集的角度说明为什么 on-policy 偏好数据是最硬的一条约束。</p>
+</div>
+
+<div class="box tip">
+<span class="box-title">直觉：为什么 on-policy 数据更值钱</span>
+<p>想象你在学下棋。<strong>off-policy 数据</strong>是别人（水平和你不同的人）下过的棋局：里面有很多你根本不会走到的局面，也缺了你现在最常犯的那些错。<strong>on-policy 数据</strong>是你<em>自己刚下的</em>那几盘：每一步都是你真实会遇到的局面，每一个错误都是你当前实际存在的弱点。同样一份反馈预算，花在后者上信息密度高得多。</p>
+<p>这也解释了一个乍看反直觉的现象：<strong>on-policy 数据的质量可以比 off-policy 数据低，效果反而更好</strong>。因为训练的目标不是「见识最好的答案」，而是「修正当前分布里的偏差」。<a href="ch12.html">第 12 章</a>讲 on-policy 蒸馏时用的是同一个道理——让学生自己生成、教师来评分，比让学生死记教师的输出更有效，因为前者消除了曝光偏差（exposure bias）。</p>
+</div>
+
+<h3>与之相关的一组词</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>术语</th><th>英文</th><th>含义</th></tr></thead>
+<tbody>
+<tr><td>在线 / 离线</td><td>online / offline</td><td>训练过程中<strong>是否还在产生新数据</strong>。DPO 离线，PPO 在线。与 on/off-policy 高度相关但不等价</td></tr>
+<tr><td>迭代式</td><td>iterative</td><td>「离线训一轮 → 用新模型重新采样 → 再训一轮」的折中。iterative DPO、拒绝采样循环都属此类</td></tr>
+<tr><td>异步 / 策略陈旧度</td><td>asynchronous / staleness</td><td>生成与训练在不同设备并行，rollout 天然落后训练若干步。用吞吐换 on-policy 程度，陈旧度通常控制在 1–4 步内，见 <a href="ch06.html">第 6 章</a></td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section>
+<h2>9. 术语速查：不带数学符号的那一半</h2>
+
+<p>后训练领域一半的沟通成本花在术语上，而且很多词是<strong>被重载过的</strong>——同一个词在不同论文里指不同的东西。下面按主题分组。</p>
+
+<h3>训练阶段</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>中文</th><th>英文（缩写）</th><th>含义</th><th>章节</th></tr></thead>
+<tbody>
+<tr><td>预训练</td><td>pretraining</td><td>在海量原始网页/代码上做 next-token 交叉熵。<strong>每个 token 都进 loss</strong></td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>中训练 / 退火</td><td>mid-training</td><td>预训练最末尾、指令数据之前的高质量数据阶段。<strong>现代后训练配方基本都从中训练检查点起步</strong>，但这个阶段很少被公开讨论</td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>指令微调 / 监督微调</td><td>instruction tuning (IFT) / supervised fine-tuning (SFT)</td><td>仍是交叉熵，但数据变成「指令–回复」对，且加 completion mask：只有回复进 loss。模型从「续写机」变成「助手」</td><td><a href="ch04.html">第 4 章</a></td></tr>
+<tr><td>偏好微调</td><td>preference fine-tuning (PreFT)</td><td>RLHF 的现代泛称，涵盖 PPO 系、DPO 系、拒绝采样。信号是回复级的<strong>对比</strong></td><td><a href="ch03.html">第 3 章</a></td></tr>
+<tr><td>可验证奖励强化学习</td><td>RLVR</td><td>把奖励模型换成一段能判对错的程序（数学答案比对、单元测试）。信号是 0/1，不可被言语说服</td><td><a href="ch07.html">第 7 章</a></td></tr>
+<tr><td>直接对齐算法</td><td>direct alignment algorithms (DAA)</td><td>跳过奖励模型、直接在偏好对上优化策略的一族方法，DPO 是代表</td><td><a href="ch08.html">第 8 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>数据与合成</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>中文</th><th>英文（缩写）</th><th>含义</th><th>章节</th></tr></thead>
+<tbody>
+<tr><td>合成数据</td><td>synthetic data</td><td>任何由 AI 系统产出的训练数据——从开放式生成到「让模型改写一段已有内容」都算</td><td><a href="ch12.html">第 12 章</a></td></tr>
+<tr><td>蒸馏（宽泛义）</td><td>distillation</td><td>用<strong>更强模型的输出</strong>训练一个模型。是造小而强模型的主力手段。是否允许通常写在开源许可证或 API 服务条款里</td><td><a href="ch12.html">第 12 章</a></td></tr>
+<tr><td>知识蒸馏（严格义）</td><td>knowledge distillation (KD)</td><td>ML 文献里的原义：学生不是学教师<em>选中的那个 token</em>，而是学教师在整个词表上的<strong>logits / 对数概率分布</strong>。损失写成 $\mathcal{L}_{\text{KD}}=-\E_x\big[\sum_t P_\phi(x_t\mid x_{&lt;t})\log P_\theta(x_t\mid x_{&lt;t})\big]$。Gemma 2/3 是现代代表</td><td><a href="ch12.html">第 12 章</a></td></tr>
+<tr><td>上下文学习</td><td>in-context learning (ICL)</td><td>不改权重，靠放进上下文窗口的信息改变行为。最简单的形式就是在 prompt 前加几个同类例子</td><td><a href="ch12.html">第 12 章</a></td></tr>
+<tr><td>思维链</td><td>chain-of-thought (CoT)</td><td>让模型把问题拆成分步推理再作答。最初的触发方式就是那句 "Let's think step-by-step"</td><td><a href="ch07.html">第 7 章</a></td></tr>
+<tr><td>AI 反馈</td><td>RLAIF</td><td>用另一个语言模型代替人类产生偏好标签。成本低几个数量级，代价是继承了那个模型的偏置</td><td><a href="ch12.html">第 12 章</a></td></tr>
+<tr><td>宪法式 AI</td><td>Constitutional AI (CAI)</td><td>用一组写好的原则（「宪法」）指导模型自我批评与改写，产出对齐数据</td><td><a href="ch12.html">第 12 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>奖励与评估</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>中文</th><th>英文（缩写）</th><th>含义</th><th>章节</th></tr></thead>
+<tbody>
+<tr><td>结果奖励模型</td><td>outcome reward model (ORM)</td><td>预测「这条推理最终会不会得出正确答案」，可逐 token 输出</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>过程奖励模型</td><td>process reward model (PRM)</td><td>在<strong>推理步骤的边界</strong>上打分，而不是只看最终答案。标注昂贵，实际收益低于直觉预期</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>生成式奖励模型</td><td>generative RM / LLM-as-a-judge</td><td>让一个语言模型用自然语言评判两条回复谁更好。灵活、可解释，但有位置偏置、长度偏置</td><td><a href="ch05.html">第 5 章</a></td></tr>
+<tr><td>Best-of-N 采样</td><td>best-of-N (BoN)</td><td>采 $N$ 条、用 RM 挑最好的一条返回。<strong>推理时</strong>方法，不改权重。是拒绝采样的「不做微调」版本</td><td><a href="ch09.html">第 9 章</a></td></tr>
+<tr><td>拒绝采样</td><td>rejection sampling (RS)</td><td>采 $N$ 条、用 RM 挑出高分的，再拿去做 SFT。<strong>最简单可用的策略改进算法</strong>，工业界离不开它</td><td><a href="ch09.html">第 9 章</a></td></tr>
+<tr><td>过优化 / 奖励攻击</td><td>over-optimization / reward hacking</td><td>代理奖励一路涨、真实质量却在跌。Goodhart 定律的具体形态。<strong>不因奖励「精确」而消失</strong>——验证器也可以被钻空子</td><td><a href="ch14.html">第 14 章</a></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>行为与产品</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>中文</th><th>英文（缩写）</th><th>含义</th><th>章节</th></tr></thead>
+<tbody>
+<tr><td>工具调用 / 函数调用</td><td>tool use / function calling</td><td>模型在生成中途输出结构化调用、拿到外部结果再继续。工具返回的 token <strong>不应计入 loss</strong>——它们不是模型生成的</td><td><a href="ch13.html">第 13 章</a></td></tr>
+<tr><td>模型上下文协议</td><td>Model Context Protocol (MCP)</td><td>把工具/数据源统一暴露给模型的开放协议，解决「每家一套工具定义」的碎片化问题</td><td><a href="ch13.html">第 13 章</a></td></tr>
+<tr><td>肤浅对齐假说 / 激发理论</td><td>Superficial Alignment Hypothesis / elicitation</td><td>「后训练只教格式和风格，知识全在预训练里」。<strong>部分正确但被过度引用</strong>——后训练确实主要在<em>激发</em>已有能力，但激发得好不好差距巨大（同一基座不同后训练的评测差距可超过 7 分）</td><td><a href="ch01.html">第 1 章</a></td></tr>
+<tr><td>模型性格</td><td>model character / persona</td><td>模型稳定表现出的语气、价值取向与拒绝边界。是可以被后训练<strong>有意设计</strong>的产品属性，不是副作用</td><td><a href="ch17.html">第 17 章</a></td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section>
+<h2>10. 记号陷阱与跨文献对照</h2>
+
+<p>本书的符号是<strong>统一过</strong>的，但你读的论文不会。下面这张表用来做翻译：左边是本书的写法，右边是你在原始论文里可能遇到的写法。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>本书</th><th>文献里的其它写法</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>$r_\phi$（奖励模型）</td><td>$r_\theta$、$r_\psi$、$R$</td><td>原书第 3 章有几处沿用 RL 惯例写 $r_\theta$。本书统一：$\theta$ 只给策略，$\phi$ 给奖励模型，$\psi$ 给价值模型</td></tr>
+<tr><td>$y_w,y_l$</td><td>$y_c,y_r$、$y^+,y^-$、$y_{\text{chosen}},y_{\text{rejected}}$</td><td>DPO 原论文用 $y_w,y_l$；数据集字段一般叫 <code>chosen</code>/<code>rejected</code>。<strong>$y_r$ 的下标和奖励 $r$ 撞车</strong>，写代码时建议一律用 <code>chosen</code>/<code>rejected</code></td></tr>
+<tr><td>$\pi_{\text{ref}}$</td><td>$\pi_{\text{SFT}}$、$\pi_0$、$\pi_{\text{base}}$</td><td>指同一个东西。用 $\pi_{\text{SFT}}$ 时是在强调「参考模型就是 SFT 检查点」这个默认选择</td></tr>
+<tr><td>$\pi_{\theta_{\text{old}}}$</td><td>$\pi_{\text{behav}}$、$\mu$</td><td><strong>不要和 $\pi_{\text{ref}}$ 搞混</strong>：一个每批更新，一个整个训练不动</td></tr>
+<tr><td>$\mathcal{D}_{\text{KL}}$</td><td>$\KL$、$D_{\text{KL}}$、$\mathbb{D}$</td><td>同一个量。真正要确认的是<strong>括号里谁在左边</strong></td></tr>
+<tr><td>$G$（组大小）</td><td>$k$、$n$、$N$</td><td>GRPO 论文用 $G$，RLOO 论文用 $k$，拒绝采样文献用 $N$</td></tr>
+<tr><td>$A_t$</td><td>$\hat A_t$、$\Psi_t$</td><td>戴帽子强调它是<strong>估计值</strong>而非真值。GAE 论文用 $\Psi_t$ 泛指「策略梯度里的那个乘子」</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box pitfall">
+<span class="box-title">四个必须当心的陷阱</span>
+<ul>
+<li><strong>两个 $\beta$ 不是一回事。</strong> RLHF 目标里的 $\beta$ 是加在 KL 项<em>前面</em>的惩罚权重，$\beta$ 越大越保守；DPO 损失里的 $\beta$ 出现在 log 概率比的<em>内部</em>，扮演隐式奖励的温度。数值区间和调参直觉都不同。<strong>看到 $\beta$ 先确认上下文。</strong></li>
+<li><strong>期望的下标必须读清楚。</strong> $\E_{y\sim\pi_\theta}[\cdot]$、$\E_{y\sim\pi_{\text{ref}}}[\cdot]$、$\E_{y\sim\mathcal{D}}[\cdot]$ 是三件完全不同的事：第一个要求<em>现场生成</em>（on-policy，贵）；第二个是 off-policy，需要重要性采样修正；第三个从固定数据集读取（便宜，DPO 走的就是这条）。<strong>「期望对谁取」几乎就是「这个算法贵不贵」的同义词。</strong></li>
+<li><strong>KL 的方向有意义。</strong> $\mathcal{D}_{\text{KL}}(\pi_\theta\|\pi_{\text{ref}})$ 与 $\mathcal{D}_{\text{KL}}(\pi_{\text{ref}}\|\pi_\theta)$ 行为不同。RLHF 标准写法是前者，因为它的期望对 $\pi_\theta$ 取——正好能用你手上已有的 rollout 估计，不需要额外采样。<strong>这不是理论选择，是工程选择。</strong>（更深一层：RL 优化的形状偏向 mode-seeking，SFT 偏向 mass-covering，这解释了为什么 RL 比 SFT「忘得少」，见 <a href="ch15.html">第 15 章</a>。）</li>
+<li><strong>$A$ 这个字母被用了两次。</strong> MDP 五元组里 $\mathcal{A}$ 是动作空间（花体），$A(s,a)$ 是优势函数（正体）。本书用花体/正体区分，但很多论文不区分，只能靠位置判断。</li>
+</ul>
+</div>
+
+<h3>把公式翻译成代码时的三个检查点</h3>
+
+<p><strong>一、这个量是序列级 $(B,)$ 还是 token 级 $(B,L)$？</strong> 奖励是序列级，log-prob 是 token 级，优势两者都可能——不匹配处的广播就是长度偏置的来源。<strong>二、要不要乘 completion mask？</strong> 凡是在 token 维度上求和的量（log-prob、KL、熵、逐 token 损失）一律要；忘了不会报错，只会让 prompt 部分主导数值。<strong>三、这份前向要不要梯度？</strong> $\pi_{\text{ref}}$、$r_\phi$、$\pi_{\theta_{\text{old}}}$ 都要包在 <code>torch.no_grad()</code> 里，否则显存莫名翻倍；$\pi_{\theta_{\text{old}}}$ 尤其容易忘——它在重要性采样比的分母上，必须 <code>detach()</code>。</p>
+
+<div class="box warn">
+<span class="box-title">注意：一个反复出现的 off-by-one</span>
+<p>「策略、参考模型、旧策略」三份 log-prob 一起用时，三者必须用<strong>完全相同</strong>的位移和 mask 计算，否则比值会错位一格。这类错误的表现是「KL 一开始就不为零」——训练刚开始时策略和参考模型是同一份权重，KL <strong>必须精确等于 0</strong>。<strong>把「step 0 的 KL 是否为 0」写成一句断言，能挡掉一大半这类问题。</strong></p>
+</div>
+</section>
+
+
+<section>
+<h2>本章小结</h2>
+
+<p>这一页不需要被「读完」，但下面这张一页速查值得单独收藏。</p>
+
+<h3>整本书的一个式子</h3>
+
+$$
+\max_\theta \; \E_{x\sim\mathcal{D},\; y\sim\pi_\theta(\cdot\mid x)}\big[r_\phi(x,y)\big]
+\; - \; \beta\,\mathcal{D}_{\text{KL}}\big(\pi_\theta(\cdot\mid x)\,\|\,\pi_{\text{ref}}(\cdot\mid x)\big)
+$$
+
+<p>读法：<strong>「在 prompt 数据集上，从当前模型采样回复，让某个标量评分尽可能高，同时不要离起点太远。」</strong> PPO、GRPO、DPO、拒绝采样都是这个式子的不同求解方式。</p>
+
+<h3>符号速查卡</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>组</th><th>核心符号</th><th>一句话</th></tr></thead>
+<tbody>
+<tr><td>语言模型</td><td>$x$, $y$, $y_t$, $y_{&lt;t}$, $\mathcal{V}$, $B/L/V$</td><td>输入、输出、token、前缀、词表、张量三维。<strong>$s_t=(x,y_{&lt;t})$，$a_t=y_t$</strong></td></tr>
+<tr><td>强化学习</td><td>$\pi_\theta$, $\tau$, $J(\theta)$, $V$, $Q$, $A$, $\gamma$</td><td>策略即语言模型；轨迹即一次 rollout；$\gamma=1$；优势是策略梯度的乘子</td></tr>
+<tr><td>概率</td><td>$\mathcal{D}_{\text{KL}}$, $H$, $\sigma$, $\rho$, $k_3$</td><td>KL 是对齐的中心对象；sigmoid 把分数差转成偏好概率；$\rho$ 是重要性采样比</td></tr>
+<tr><td>RLHF</td><td>$r_\phi$, $\pi_{\text{ref}}$, $\beta$, $y_w/y_l$, $\succ$</td><td>学出来的奖励、冻结的锚点、正则强度、偏好对</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>要点清单</h3>
+
+<ul>
+<li><strong>语言模型的一切都是 log-prob。</strong> 自回归分解 → 交叉熵 = KL = NLL；数值稳定性与可导性决定了代码里流动的永远是对数概率。</li>
+<li><strong>MDP 映射的三处退化决定了算法设计：</strong> 转移确定 → 序列概率可精确计算（KL、IS 比、DPO 的共同前提）；奖励只在末尾 → 值函数信息量低（GRPO 可以丢掉价值模型）；$\gamma=1$ → 打折等于人为惩罚靠后的 token。</li>
+<li><strong>优势 = 奖励减基线</strong>，减去任何与动作无关的基线都不引入偏差、只降方差。RLOO/GRPO 把基线从「学出来的价值模型」换成了「同一 prompt 下其它样本的均值」。</li>
+<li><strong>KL 一律用 $k_3=(\rho-1)-\log\rho$ 估计</strong>（$\rho=\pi_{\text{ref}}/\pi_\theta$）：既无偏又逐 token 非负，方差比 $k_1$ 低一个数量级，是几乎没有代价的免费午餐。</li>
+<li><strong>on-policy 有两套定义</strong>，RL 圈严格、偏好微调圈宽泛。真正的分水岭是数据是不是由当前模型产生的，而不是损失函数长什么样。</li>
+<li><strong>写代码时永远问三句：</strong>序列级还是 token 级？要不要乘 completion mask？这份前向要不要梯度？外加一句断言——step 0 的 KL 必须精确为 0。</li>
+</ul>
+</section>
+
+<section>
+<h2>延伸阅读</h2>
+
+<h3>补基础</h3>
+<ul>
+<li><a href="http://incompleteideas.net/book/the-book-2nd.html">Sutton &amp; Barto, <em>Reinforcement Learning: An Introduction</em> (2018)</a> — RL 的标准教材。读第 3 章（MDP）和第 13 章（策略梯度）就足以支撑本书全部内容，其余可跳。</li>
+<li>Sebastian Raschka, <em>Build a Large Language Model (From Scratch)</em> — 如果第 1 节的张量解剖读起来吃力，从这本补。</li>
+<li><a href="https://rail.eecs.berkeley.edu/deeprlcourse/">UC Berkeley CS285: Deep Reinforcement Learning</a> — 想把策略梯度那套推导彻底搞明白时看，比教科书更贴近现代实现。</li>
+</ul>
+
+<h3>本页几个符号的原始出处</h3>
+<ul>
+<li><a href="http://joschu.net/blog/kl-approx.html">John Schulman, <em>Approximating KL Divergence</em> (2016)</a> — $k_1/k_2/k_3$ 的唯一权威出处。所有 RLHF 代码库都在用它，但几乎没有论文解释为什么，只有这篇博客讲清楚了。</li>
+<li><a href="https://arxiv.org/abs/1706.03762">Attention Is All You Need (2017)</a> — Transformer 与自注意力；第 1 节的 LM head / logits 那套结构来自这里。</li>
+<li><a href="https://arxiv.org/abs/1503.02531">Hinton et al., <em>Distilling the Knowledge in a Neural Network</em> (2015)</a> — 「知识蒸馏」严格定义的源头，解释了它和口语里的「蒸馏」不是一回事。</li>
+<li><a href="https://arxiv.org/abs/1506.02438">GAE (2015)</a> — $\lambda$、$\delta_t^V$ 与「策略梯度乘子」这套记号的出处。</li>
+</ul>
+
+<h3>符号落地成代码</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2203.02155">InstructGPT (2022)</a> — $\pi_{\text{ref}}$、$r_\phi$、$\beta$ 这套记号在语言模型上的第一次完整亮相。</li>
+<li><a href="https://arxiv.org/abs/2305.18290">DPO (2023)</a> — 隐式奖励与配分函数 $Z(x)$ 消去的那段推导；完整过程在 <a href="ch08.html">第 8 章</a>。</li>
+<li><a href="https://arxiv.org/abs/2402.03300">GRPO / DeepSeekMath (2024)</a> — 组内标准化优势的原始定义，即第 4 节表里的那一行。</li>
+<li><a href="https://arxiv.org/abs/2402.14740">RLOO (2024)</a> — 留一法基线，以及「RLHF 其实不需要 PPO 那么复杂」这个论点。</li>
+</ul>
+
+<h3>相邻的两个附录</h3>
+<ul>
+<li><a href="appendix-b.html">附录 B · 不只是「文风」</a> — 反驳「后训练只改风格」，与第 9 节的「肤浅对齐假说」直接相关。</li>
+<li><a href="ch15.html">第 15 章 · 正则化</a> — 第 6 节的 KL 估计器在那里有完整的数值实验、梯度推导和 $\beta$ 选型讨论。KL 相关的问题优先去那里查。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="ch17.html"><span class="dir">← 上一章</span>模型性格与产品化</a>
+  <a class="nxt" href="appendix-b.html"><span class="dir">下一章 →</span>附录 B · 不只是「文风」</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

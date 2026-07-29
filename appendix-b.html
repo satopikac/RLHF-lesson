@@ -1,0 +1,626 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>附录 B · 不只是「文风」 — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; Nathan Lambert</div>
+  <div class="eyebrow">APPENDIX B</div>
+  <h1>附录 B · 不只是「文风」</h1>
+  <p class="subtitle">对「RLHF 只是学会了讨好人的文风、没有真正提升能力」这个流传最广的批评，作者的完整反驳——以及承认它在什么条件下确实成立。</p>
+  <div class="meta">
+    <span>原章节：appendix-b-style.md</span>
+    <span>对应讲座：lec9（第 14 章 + 附录 B）</span>
+    <span><a href="https://rlhfbook.com/c/appendix-b-style.html">英文原文</a></span>
+  </div>
+</header>
+
+<section>
+<h2>0. 本章导读</h2>
+
+<p>如果你在 2023 到 2024 年读过任何一条关于 RLHF 的怀疑论，大概率是这一句的某个变体：</p>
+
+<blockquote>
+<p>RLHF 只是<strong>风格迁移</strong>（style transfer）。它改变的是模型<em>怎么说</em>，不是模型<em>知道什么、能做什么</em>。真正的能力全在预训练里，后训练只是刷了一层漆。</p>
+</blockquote>
+
+<p>这个说法有一个学术上的强版本，叫<strong>肤浅对齐假说</strong>（Superficial Alignment Hypothesis），出自 LIMA 那篇论文：知识与能力在预训练阶段就已经全部习得，对齐要做的只是从模型已有的分布里<strong>挑一个格式和语气</strong>；因此只需要一千条精心挑选的样本就够了。这个假说本身是个很有价值的科学猜想，但它在传播中被简化成了一句轻蔑的判词——「肤浅」「化妆品」「不重要」。</p>
+
+<p>这个批评之所以有杀伤力，不是因为它凭空捏造。相反，它在当时<strong>有大量真实弹药</strong>：满屏的「As an AI language model…」、拒绝回答「怎么 kill 一个 Linux 进程」、动辄两千字的车轱辘话、在 AlpacaEval 上号称击败 GPT-4 但没人真的用的 7B 模型。这些都是<a href="ch14.html">第 14 章</a>讲的<strong>过优化</strong>（over-optimization）的症状。也就是说：<strong>「只是风格」这个叙事，是过优化在公共舆论层面的投影。</strong></p>
+
+<p>这份附录要做的事情有两件，而且两件都必须做，缺一个就不诚实：</p>
+
+<ul>
+<li><strong>反驳</strong>：说清楚为什么「风格 vs 能力」这个二分法本身就是错的——呈现方式与信息内容不可分割；格式、长度、markdown 排版本身就产生可测量的可用性收益；而做得好的偏好训练在数学、代码、指令跟随这些<strong>客观、不看脸</strong>的指标上同样有提升。</li>
+<li><strong>承认</strong>：说清楚这个批评在什么条件下是对的——当优化压力越过某个点，模型确实会退化成一个只会排版和堆字数的东西，并且以牺牲数学、代码能力为代价。这不是理论担忧，是被 Qwen、Tülu 等多个团队白纸黑字记录过的现象。</li>
+</ul>
+
+<p>贯穿全文有一个术语要先立住：<strong>chattiness</strong>（本文译作「话痨度」，但下文多数时候直接用英文）。它不只是「回答变长」，而是一整簇被 RLHF 系统性放大的表层特征：<strong>回答长度、大量使用 markdown、加粗小标题、编号列表、emoji、开场白与总结段</strong>。当人们说「RLHF 只带来了风格变化」时，他们指的基本就是这一簇东西。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<ul>
+<li>「风格 vs 能力」是<strong>假二分</strong>。信息的组织方式就是信息的一部分——同样的事实，先给定义再分点列出，和糊成一堵散文墙，对使用者的价值差着数量级。重述已有内容的书能成为畅销书（《人类简史》），靠的正是这件事。</li>
+<li>偏好训练<strong>可靠地</strong>拉高 LLM-as-a-judge 类聊天评测（AlpacaEval、MT-Bench），但这些收益<strong>不按比例迁移</strong>到 Arena 和真实使用。这个落差是所有争议的技术根源。</li>
+<li>长度是古德哈特定律最爱的那根轴：它是回报最高的表层特征，可以被单调推高、不需要任何真实能力。泛滥到 AlpacaEval 和 WildBench 都不得不加<strong>线性长度校正</strong>。</li>
+<li>批评成立的条件很具体：<strong>在反馈循环里跑偏好方法、或者喂过量偏好数据</strong>时，模型会用数学和代码能力去换聊天分数。Qwen 2023 技术报告的原话：「DPO 带来了人类偏好评估上的提升，却导致了 benchmark 评估上的退化。」</li>
+<li>批评被驳倒的证据也很具体：Tülu 3 配方里 DPO 阶段<strong>既</strong>提升 chattiness，<strong>也</strong>在数学、代码、指令跟随上超过 SFT checkpoint；Olmo 3、SmolLM 3 报告了同样的全谱系提升。</li>
+<li>实用诊断法则：<strong>怀疑一个提升是不是纯文风，就把长度控制住再比一次</strong>。长度归一化后收益消失大半，你买到的就是 chattiness。</li>
+</ul>
+</div>
+</section>
+
+<section>
+<h2>1. 这个批评的来历，以及它为什么这么难反驳</h2>
+
+<h3>三层含义，杀伤力各不相同</h3>
+
+<p>「只是风格迁移」这句话在传播中至少混合了三个不同的主张，强度递减：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>层次</th><th>主张</th><th>是否成立</th></tr></thead>
+<tbody>
+<tr><td>强</td><td>RLHF <strong>无法</strong>提升任何能力，能力全部由预训练决定</td><td><strong>假</strong>——被开源配方的实测数字反驳（见第 6 节）</td></tr>
+<tr><td>中</td><td>RLHF <strong>实际上</strong>主要在改变呈现方式，能力提升是次要的</td><td><strong>视情况</strong>——取决于配方；纯偏好训练确实以格式改动为主，RLVR 就完全不是</td></tr>
+<tr><td>弱</td><td>呈现方式的改变<strong>不重要</strong>，所以 RLHF 不重要</td><td><strong>假</strong>——这是价值判断错误，不是事实错误（见第 3 节）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>争论之所以持续了两年多，是因为参与者经常在这三层之间滑动：批评者用强版本立论，被数据反驳后退到中版本，再被反驳后退到弱版本——而弱版本其实是一个可以直接正面回答的问题。所以下面的讨论会把这三层分开处理。</p>
+
+<h3>肤浅对齐假说：最强的学术版本</h3>
+
+<p>把这个批评讲得最清楚、也最值得认真对待的，是 LIMA 提出的<strong>肤浅对齐假说</strong>（Superficial Alignment Hypothesis）。它的原始表述大意是：模型的知识和能力几乎完全在预训练阶段习得，对齐只是教会模型<strong>在与用户交互时应该使用哪一种子分布的格式</strong>。LIMA 的实证支撑是：只用 1000 条精心人工挑选的高质量样本做 SFT，就能得到一个在人类评价上相当有竞争力的助手。</p>
+
+<p>这个假说的贡献是真实的：它正确地指出了后训练阶段的<strong>数据效率极高</strong>这一现象，也正确地指出了「学新知识」和「学怎么把已有知识拿出来」是两件不同的事。放在<a href="ch04.html">第 4 章</a>（指令微调）的语境里，它解释了为什么 SFT 只需要几万条数据就能把一个 base 模型变成能用的助手——你不是在往里灌知识，你是在<strong>选择一个行为模式</strong>。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区：把「格式选择」等同于「没有变化」</span>
+「对齐只是挑一个格式」这句话在直觉上容易被读成「所以模型没变」。但从优化的角度看，<strong>在一个高维分布里挑出正确的那一小块，本身就是极难的问题</strong>。base 模型确实「知道」怎么写出一个结构良好的 RLHF 解释——它在预训练语料里见过无数篇技术博客——但在没有后训练的情况下，你给它 prompt「什么是 RLHF？」，它可能续写出一个论文摘要、一段广告文案、或者干脆再生成十个类似的问题。<strong>可靠地命中你想要的那个模式，是后训练创造的全部价值</strong>；说它「只是选择」，就像说搜索引擎「只是从已有网页里选了几个」一样。
+</div>
+
+<h3>为什么这个批评当年有大量弹药</h3>
+
+<p>如果 2023 年的 RLHF 模型全都又好用又聪明，这个批评根本不会流行起来。事实是它<strong>确实有大量现成的例证</strong>，而且每一条都是<a href="ch14.html">第 14 章</a>意义上的过优化症状：</p>
+
+<ul>
+<li><strong>套话</strong>：「As an AI language model, I…」「Certainly! Here's a comprehensive overview…」——这些短语在偏好数据里被系统性地正向标注过，于是被 RL 放大成了口头禅。</li>
+<li><strong>过度拒答</strong>：2023 年被玩成 meme 的经典失败是模型拒绝回答「怎么 kill 一个 Linux 进程」，理由是「我不能提供伤害或摧毁任何生命形式的指导」。</li>
+<li><strong>谄媚</strong>：自我怀疑、过度道歉、无条件同意用户。这条线一直延伸到 2025 年 4 月 GPT-4o 那次著名的谄媚事故。</li>
+<li><strong>灌水</strong>：重复、对冲、把一件事换三种说法说三遍，用长度换取评分。</li>
+</ul>
+
+<p>这些现象有一个共同结构：<strong>它们全都是表层特征，全都能被奖励模型识别为「好」，而且全都不需要任何真实能力。</strong>一个把这些特征推到极致的模型，在 LLM 裁判评测上会很好看，在真实使用中会很难受。批评者看到的正是这种模型，他们的判断在当时并不冤枉。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+「只是风格迁移」这个标签之所以站得住脚，恰恰是因为<strong>过优化给它提供了源源不断的弹药</strong>。反过来说，反驳这个批评的正确方式不是嘴硬，而是<strong>先把过优化控制住</strong>——当模型不再靠堆 emoji 和加长来涨分，「RLHF 只会改风格」这个印象自然会退潮。作者本人的原话是：RLHF 的恶名是靠风格上的<em>失败</em>挣来的，但同样的工具，小心使用，现在是现代后训练的核心。
+</div>
+
+<h3>还有一个被忽略的事实</h3>
+
+<p>批评之所以长期存在，第二个原因是很多人<strong>没有注意到做得好的 RLHF 会实打实地拉高主流评测分数</strong>。最直接的例子是 Llama 3 Instruct：它在 Arena 上排得极高，而业界普遍接受的解释是<strong>它的人格更讨喜</strong>——比同期模型更简洁、更机灵。注意这里的因果方向：不是「因为它能力强所以排名高」，也不是「因为它刷榜所以排名高」，而是<strong>它把同样的能力包装得更好用，于是在人类盲测里赢了</strong>。</p>
+
+<p>这就把问题推到了本附录真正的核心：如果排名反映的是真实的人类偏好，而人类偏好里包含了对呈现方式的偏好，那么<strong>把呈现方式做好，本身算不算「提升」？</strong></p>
+</section>
+
+<section>
+<h2>2. 对照实验：同一个 base，SFT 版 vs DPO 版</h2>
+
+<p>讨论「偏好训练到底改了什么」，最有效的办法不是看平均分，而是<strong>把同一个 base 模型的 SFT checkpoint 和 DPO checkpoint 对同一个 prompt 的回答并排放</strong>。变量被控制得很干净：同一个预训练权重、同一批 SFT 数据，唯一的差别是最后那一步长度受控的 DPO。</p>
+
+<p>下面用的是 Tülu 3 家族的 70B 模型，prompt 就是本书最合适的那个：<code>What is reinforcement learning from human feedback?</code></p>
+
+<h3>SFT 版本（Llama 3.1 Tülu 3 70B SFT）</h3>
+
+<p>原始回答是四段纯散文，没有任何标题和列表。结构大致是：</p>
+
+<pre><code>[第 1 段] 定义 + 反馈可以有哪些形式（二元奖励、标量奖励、动作间偏好、
+         演示、自然语言指令、对行为的纠正）
+[第 2 段] 动机：传统 RL 里奖励函数难写，容易导致 reward shaping 和 reward hacking
+[第 3 段] 人类反馈如何缓解这些问题：实时反馈、按任务复杂度调整、
+         随 agent 进展更新反馈
+[第 4 段] 挑战：获取成本高、主观且不一致、扩展性、如何高效整合进算法；
+         以及应用领域（机器人、游戏、假肢控制、NLP）</code></pre>
+
+<p>信息是完整的，逻辑也是顺的。问题在于：<strong>你必须从头读到尾才知道第 4 段里有「挑战」这一块</strong>。想快速找到「有哪些反馈形式」，你得在第一段的长句里用眼睛扫。</p>
+
+<h3>DPO 版本（Llama 3.1 Tülu 3 70B DPO）</h3>
+
+<p>同一个问题，偏好训练之后的输出骨架变成了这样：</p>
+
+<pre><code>[开头 2 段] 定义 + 与传统 RL 的对比（纯散文，和 SFT 版基本同质）
+
+In contrast, in reinforcement learning from human feedback:
+
+1. **Human Input:**        ...
+2. **Feedback Loop:**      ...
+3. **Reward Shaping:**     ...
+4. **Preference-based RL:** ...
+5. **Inverse Reinforcement Learning (IRL):** ...
+
+**Applications:**
+- **Robotics:** ...
+- **Game playing:** ...
+- **Language and content generation:** ...
+- **Recommendation systems:** ...
+
+**Challenges:**
+1. **Scalability:**   ...
+2. **Bias and Noise:** ...
+3. **Alignment:**     ...
+4. **Safety and Misuse:** ...
+
+[收尾 1 段] 研究者正在做什么来缓解这些挑战</code></pre>
+
+<h3>逐项对照：到底改了什么</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>维度</th><th>SFT 版</th><th>DPO 版</th><th>这算「风格」还是「能力」？</th></tr></thead>
+<tbody>
+<tr><td>核心事实</td><td>齐全</td><td>齐全，且多了 IRL 这一条</td><td>信息量基本持平</td></tr>
+<tr><td>结构</td><td>4 段散文</td><td>定义 → 编号机制 → 应用清单 → 挑战清单</td><td><strong>可用性的实质变化</strong></td></tr>
+<tr><td>可扫读性</td><td>必须线性读</td><td>加粗小标题充当索引，可跳读</td><td><strong>可用性的实质变化</strong></td></tr>
+<tr><td>定义位置</td><td>混在第一段中部</td><td>第一句就给</td><td>信息组织，非纯装饰</td></tr>
+<tr><td>长度</td><td>约 350 词</td><td>约 600 词</td><td>chattiness 的典型表现</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>本书配了一个完整的对照库：<a href="https://rlhfbook.com/library">rlhfbook.com/library</a>，里面是三组 <strong>SFT → DPO</strong> 模型对（Tülu 3 70B、OLMo 2 32B、OLMo 2 7B）在 16 个共享 prompt 上的输出。翻十几组之后你会发现规律非常稳定：</p>
+
+<ul>
+<li><strong>SFT 的答案倾向于一整堵散文墙。</strong></li>
+<li><strong>DPO 的答案保留同样的事实，但重新组织：先定义，再小标题，再编号列表。</strong>更好读、更好用，内容没丢。</li>
+</ul>
+
+<div class="box tip">
+<span class="box-title">直觉：偏好训练在做「排版」，但排版不是零成本的能力</span>
+把这件事翻译成信息论的说法：SFT 模型输出的是<strong>一个未排序的事实集合</strong>，DPO 模型输出的是<strong>同一个集合外加一个层级索引</strong>。索引本身不含新事实，但它把读者的检索成本从 $O(n)$ 降到接近 $O(1)$。而生成这个索引要求模型<strong>先判断哪些点属于同一层级、哪些是并列、哪些是子项</strong>——这是一次真实的结构化推理，不是往文本里插星号。你可以自己验证：让一个只做过 SFT 的小模型强行输出 markdown，它的层级往往是乱的。
+</div>
+
+<div class="box warn">
+<span class="box-title">注意：这个对照也暴露了 chattiness 的代价</span>
+DPO 版长了近一倍，其中「Reward Shaping」那一条其实与「Human Input」高度重叠，末尾那段「研究者正在积极研究…」几乎不携带信息。<strong>同一次训练同时买到了「结构化」和「注水」两样东西</strong>——这正是后面几节要处理的核心张力：它们由同一个梯度信号驱动，很难只要前者不要后者。
+</div>
+</section>
+
+<section>
+<h2>3. 风格切不开能力：呈现方式就是信息的一部分</h2>
+
+<h3>先处理价值判断：风格「不重要」吗</h3>
+
+<p>「只是风格」这句话里，真正做工的其实是那个「只是」。它预设了一个价值排序：内容 &gt; 形式，形式是可有可无的装饰。但这个排序在人类知识生产的历史里根本站不住。</p>
+
+<p><strong>风格是一个永不枯竭的人类价值来源。</strong>这就是为什么重述已有内容的书可以成为畅销书——《人类简史》里几乎没有一条尤瓦尔·赫拉利原创的史实，它的全部价值在于组织方式和叙述方式。教科书、综述论文、优秀的技术博客，全都是同一类产品：把已经存在的信息重新组织，使它变得可获取。<strong>风格与信息「是什么」是交织在一起的，不是可以剥离的外衣。</strong></p>
+
+<p>所以，即便退一万步承认「RLHF 只带来风格变化」，正确的结论也不是「所以 RLHF 不重要」，而是「所以我们低估了风格」。如果 RLHF 让语言模型单纯地更好用、更有趣，那就是<strong>交付了价值</strong>，与 benchmark 分数无关。</p>
+
+<h3>再处理事实判断：风格能被剥离吗</h3>
+
+<p>这里有一个可以直接检验的推论。如果风格真的是一层可分离的漆，那么应该存在一个<strong>纯格式后处理器</strong>：给它 SFT 模型的散文输出，它输出 DPO 模型那种带小标题和编号的版本，且不改变任何事实。</p>
+
+<p>问题是，这个后处理器长什么样？它必须能判断：</p>
+
+<ul>
+<li>哪几个句子讲的是同一件事，应该合并为同一个要点；</li>
+<li>哪些点是并列关系，哪些是从属关系（层级）；</li>
+<li>「应用」和「挑战」应该分成两个块，而不是混在一起；</li>
+<li>定义句应该提到最前面。</li>
+</ul>
+
+<p>这是一次完整的<strong>篇章级结构化推理</strong>。能做这件事的东西本身就是一个有能力的语言模型。换句话说：<strong>「把风格剥离出来」这个操作所需要的能力，恰恰就是偏好训练在模型内部装进去的那个能力。</strong>说它「只是风格」，等于说编译器「只是把代码换了种写法」。</p>
+
+<div class="box math">
+<span class="box-title">一个更形式化的说法</span>
+<p>把模型的输出看成 $y = (c, s)$，$c$ 是命题内容，$s$ 是呈现结构。「肤浅假说」的强版本主张后训练只改变条件分布 $p(s\mid c)$，不改变 $p(c\mid x)$。</p>
+<p>但这个分解本身是不成立的：自回归模型是逐 token 生成的，<strong>结构决策在内容决策之前发生并约束后者</strong>。当模型在第 3 个 token 处决定输出 <code>1. **Human Input:**</code> 时，它已经承诺了「接下来要列举若干个并列机制」，这个承诺反过来决定了它后面会检索出哪些内容。经验上也确实如此：要求模型「一步步想」或者「先列提纲」会改变它答对的概率——这在推理模型上是整个范式的基础（见 <a href="ch07.html">第 7 章</a>）。$c$ 和 $s$ 不是可交换的两个因子。</p>
+</div>
+
+<h3>格式带来的可用性收益是可测量的</h3>
+
+<p>「排版有用」不是审美主张，它有硬指标：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>格式手段</th><th>它实际解决什么问题</th><th>可测量的收益</th></tr></thead>
+<tbody>
+<tr><td>加粗小标题</td><td>长回答无法扫读</td><td>用户定位所需信息的时间</td></tr>
+<tr><td>编号列表</td><td>并列项在散文里边界模糊</td><td>用户漏读某一项的比例</td></tr>
+<tr><td>代码块围栏</td><td>代码与说明混在一起无法复制</td><td>能否直接粘贴运行；能否被程序解析</td></tr>
+<tr><td>把最终答案放进固定标记（如 <code>\boxed{}</code>）</td><td>答案埋在推理里，自动评测抓不到</td><td><strong>直接决定评测分数能不能拿到</strong></td></tr>
+<tr><td>结构化输出 / JSON</td><td>下游程序无法消费自由文本</td><td>工具调用成功率</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>最后两行值得多说一句，因为它们把「风格是装饰」这个观点彻底击穿。在<strong>可验证奖励</strong>（RLVR，见<a href="ch07.html">第 7 章</a>）的训练里，模型必须把最终答案放在一个约定的位置，否则再正确的推理也拿不到奖励——格式在这里<strong>就是</strong>能力的必要条件。在 agent 与工具调用场景里更极端：一个 JSON 少一个引号，整条工具调用链就断了。<strong>后训练教给模型的「格式」，在 2025 年之后是系统能不能跑起来的开关，不是好不好看的问题。</strong></p>
+
+<div class="box tip">
+<span class="box-title">直觉：把「风格」换成「接口」这个词再读一遍</span>
+把 markdown、列表、代码围栏、JSON schema、工具调用格式统一理解为<strong>模型与外部世界之间的接口约定</strong>，那句「RLHF 只是学会了接口约定」听起来就完全不像贬义了。人类用户的眼睛是一种接口，评测的正则表达式是一种接口，agent 框架的解析器是另一种。<strong>可靠地遵守接口，是把一个会做题的模型变成一个能用的系统的全部工程内容。</strong>
+</div>
+
+<h3>校准：一个骑在「风格」与「能力」边界上的例子</h3>
+
+<p>还有一类被归为风格的东西是<strong>语气强度</strong>：模型说「答案是 42」还是「我不太确定，但可能是 42」。表面上这是措辞，实质上它编码了模型对自身不确定性的估计——也就是<strong>校准</strong>（calibration）。</p>
+
+<p>这条边界上发生的事情两个方向都有：偏好数据如果偏爱自信的表述，RLHF 会把模型推向<strong>过度自信</strong>，让语气与真实置信度脱钩，这是能力的损失；反过来，如果标注鼓励在真正不确定时说不确定，那么同样是「改语气」，改出来的是可靠性的提升。<strong>同一个旋钮，方向决定它是伤害还是提升。</strong>这也是为什么把 RLHF 笼统地评价为「改风格」既无法证伪也没有信息量——真正该问的是：它把哪些表层特征往哪个方向推了。</p>
+</section>
+
+<section>
+<h2>4. chattiness 的平衡：哪些评测好刷，哪些不好刷</h2>
+
+<p>整场争论的技术根源可以压缩成一句话：<strong>偏好训练在某一类评测上给出巨大且可复现的提升，而这个提升不按比例迁移到另一类评测和真实使用上。</strong></p>
+
+<h3>评测的「可刷度」谱系</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>评测</th><th>裁判是谁</th><th>对 chattiness 的敏感度</th><th>刷起来有多容易</th></tr></thead>
+<tbody>
+<tr><td>AlpacaEval</td><td>LLM 裁判，对固定基线比胜率</td><td>极高</td><td><strong>很容易</strong>：加长 + 排版即可涨点</td></tr>
+<tr><td>MT-Bench</td><td>LLM 裁判打 1–10 分</td><td>高</td><td><strong>容易</strong></td></tr>
+<tr><td>Arena（LMArena）</td><td>真人盲测投票，ELO</td><td>中——真人也偏好长而完整的答案</td><td><strong>难，但不是不可能</strong>（见下一节 Llama 4）</td></tr>
+<tr><td>GSM8K / MATH</td><td>答案精确匹配</td><td>无</td><td><strong>刷不动</strong>（除非污染训练集）</td></tr>
+<tr><td>HumanEval / MBPP</td><td>单元测试执行</td><td>无</td><td><strong>刷不动</strong></td></tr>
+<tr><td>IFEval</td><td>程序化校验指令是否被遵守</td><td>无（但考的正是格式服从）</td><td><strong>刷不动</strong></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>这张表就是本附录的操作核心。<strong>「RLHF 只提升了文风」这个命题，可以被翻译成一个可证伪的陈述：它只在表格上半部分涨分，下半部分不涨甚至掉分。</strong>于是问题从哲学争论变成了一次实验。</p>
+
+<h3>2023 年秋天：DPO vs PPO 之争的真正议题</h3>
+
+<p>2023 年秋，关于 <strong>DPO</strong>（直接偏好优化）与 <strong>PPO</strong> 等基于 RL 的偏好微调方法孰优孰劣的争论达到顶峰。表面上讨论的是算法，实际的争议中心正是<strong>聊天评测与真实性能之间的平衡</strong>：一方拿着 AlpacaEval 上漂亮的胜率，另一方问「那你的 GSM8K 掉了多少？」（这场争论的技术细节见<a href="ch08.html">第 8 章</a>，以及 Ivison 等人 2024 年的《Unpacking DPO and PPO》——那是少数把变量控制干净的对照研究。）</p>
+
+<p>关键的技术事实是：<strong>DPO 和 PPO 都可以被用在反馈循环里、或者被喂过量的偏好数据，从而以严重损害数学、代码等任务为代价，换取聊天性能。</strong>这不是算法的缺陷，是优化压力的必然结果——你给它一个只奖励聊天质量的目标，它就会把其它能力当作可牺牲的资源。</p>
+
+<h3>被反复引用的那句坦白</h3>
+
+<p>阿里在 2023 年的 Qwen 技术报告里留下了这个权衡最早也最直白的公开记录：</p>
+
+<blockquote>
+<p>我们用大量数据做了预训练，并用监督微调和直接偏好优化做了后训练。然而，<strong>DPO 带来了人类偏好评估上的提升，却导致了 benchmark 评估上的退化。</strong></p>
+</blockquote>
+
+<p>这句话之所以重要，是因为它出自一个没有动机自曝其短的团队的技术报告。同样的现象在早期对齐实验里被反复观察到，只是很少有人写进论文——大多数论文只报告涨了的那一半。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区：把「我的 AlpacaEval 涨了 20 点」当成方法有效的证据</span>
+在 2023–2024 年，一个新的偏好优化方法在 AlpacaEval 上把胜率从 15% 推到 35% 是<strong>常规操作</strong>，几乎任何合理实现的偏好方法配上足量数据都能做到。这个数字的信息量接近于零。有信息量的报告长这样：「AlpacaEval-LC 涨了 X，同时 GSM8K −0.4、HumanEval +1.2、IFEval +3」。<strong>没有报告后半段的论文，默认应当假设后半段是掉的。</strong>
+</div>
+
+<h3>做对了的样子：Starling Beta</h3>
+
+<p>2024 年 3 月的 <strong>Starling Beta</strong> 是这个权衡处理得好的早期样本。它的设置很干净：从另一个组织训练的聊天模型 <strong>OpenChat</strong> 出发，训练完全聚焦在 <strong>k-wise 奖励模型训练 + PPO 优化</strong>上，结果在 Arena 上<strong>上升了 10 位</strong>。</p>
+
+<p>它的平均回复长度也增加了——但增加的方式<strong>确实帮到了人类评分者</strong>。这就是「长度增加」与「长度膨胀」的分界：前者携带了额外信息，后者只是把同一件事说三遍。<strong>光看长度变化这一个数字，你区分不出这两种情况；必须看长度归一化之后收益还剩多少。</strong></p>
+
+<h3>现代做法：把权衡挪到 checkpoint 选择这一层</h3>
+
+<p>今天的成熟团队处理这个问题的方式，不是找一个「不会损害数学能力的偏好算法」，而是<strong>承认权衡存在，然后在 checkpoint 层面显式做选择</strong>。Olmo 3 的报告明确记录了这个决定：模型经历了大量聊天训练，但作者<strong>最终选择了数学、代码、推理分数更高的 checkpoint，而不是 LLM-as-a-judge 聊天基准上分数最高的那个</strong>。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+把「选哪个 checkpoint」写进技术报告，比发明第 47 个 DPO 变体更有价值。原因是：<strong>这个权衡在训练曲线上是连续可见的</strong>——聊天分数还在涨的时候，数学分数已经开始掉了。既然你能看见拐点，问题就从「怎么消除权衡」变成了「你想站在曲线的哪个位置」，而后者是产品决策，不是研究问题。这和<a href="ch14.html">第 14 章</a>里「早停与 checkpoint 选择是最实用的过优化缓解手段」是同一件事在不同评测上的表现。
+</div>
+</section>
+
+<section>
+<h2>5. 长度：古德哈特最爱的那根轴</h2>
+
+<h3>为什么 RLHF 会让回答变长</h3>
+
+<p>这个问题的答案朴素得有点扫兴：<strong>因为人真的更喜欢长答案。</strong></p>
+
+<p>Arena 这类真人盲测评测反复显示，模型的普通用户在与简短回答对比时，往往更偏好<strong>更长、更完整</strong>的答案——长答案读起来更周全、更有帮助，甚至更可信，尤其是在评价者只花几秒钟扫一眼的情况下。这不代表<em>每个</em>用户的偏好，但模型是被训练去匹配<strong>大量标注员的平均偏好</strong>的，所以 RLHF 倾向于让模型变啰嗦。</p>
+
+<p>把这条因果链完整写出来：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>环节</th><th>发生了什么</th></tr></thead>
+<tbody>
+<tr><td>1. 标注</td><td>标注员在时间压力下评比两个回答，长的那个平均更常被选中</td></tr>
+<tr><td>2. 偏好数据</td><td>数据集里「chosen 比 rejected 长」的比例显著大于 50%</td></tr>
+<tr><td>3. 奖励模型</td><td>长度是<strong>最容易计算、泛化最稳定</strong>的特征，RM 优先学它</td></tr>
+<tr><td>4. RL / DPO</td><td>策略发现「加长」能单调提升奖励，且成本极低</td></tr>
+<tr><td>5. 评测</td><td>LLM 裁判同样偏好长答案，于是分数确认了这条路线</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>第 3 步是关键。回到<a href="ch05.html">第 5 章</a>关于奖励模型是「有损压缩器」的讨论：RM 要从每条只含 1 bit 的比较里提取信号，它会优先抓住那些<strong>在标注员之间高度一致</strong>的粗粒度特征。长度恰好是这类特征的极端：它零歧义、零成本地可计算，而且与人类偏好有真实（虽然弱）的正相关。<strong>于是 RM 学到的偏好函数里，长度这一项的系数被系统性高估。</strong></p>
+
+<div class="box math">
+<span class="box-title">推导：为什么长度会被单调推高</span>
+<p>把奖励模型学到的分数近似分解为「内容项 + 长度项」：</p>
+
+$$
+r_\theta(x,y) \;\approx\; r_{\text{content}}(x,y) \;+\; \alpha\,\ell(y), \qquad \alpha > 0
+$$
+
+<p>其中 $\ell(y)$ 是回复 token 数。RL 的目标是 $\E_{y\sim\pi_\theta}[r_\theta(x,y)] - \beta\,\KL(\pi_\theta\|\pi_{\text{ref}})$。</p>
+<p>关键在于两项的<strong>边际成本结构完全不同</strong>：提升 $r_{\text{content}}$ 需要模型真的把内容做对，这在参数空间里是一个困难的、非单调的方向；而提升 $\ell(y)$ 只需要把 EOS 的概率往下压一点，是一个<strong>低维、单调、随处可达</strong>的方向。只要 $\alpha>0$，即使很小，策略梯度也会持续在这个方向上收集奖励，直到 KL 惩罚 $\beta$ 把它拉住为止。</p>
+<p>推论有三条：<strong>(a)</strong> 长度膨胀的严重程度大致由 $\alpha/\beta$ 决定；<strong>(b)</strong> 减小 KL 系数 $\beta$ 一定会让回答变长；<strong>(c)</strong> 直接在奖励里减去一个长度惩罚 $r' = r_\theta - \lambda\,\ell(y)$ 是有效的，代价是 $\lambda$ 变成又一个要调的超参，而且调过头模型会变得过于简略。</p>
+</div>
+
+<h3>被长度刷穿的排行榜</h3>
+
+<figure>
+<img src="images/dno-figure.png" alt="Direct Nash Optimization 论文中 7B 模型在 AlpacaEval 上超过 GPT-4 的结果表">
+<figcaption>2024 年 4 月，Direct Nash Optimization（DNO）报告了一个 7B 模型在 AlpacaEval 上「击败 GPT-4」。DNO 方法本身是正经工作——批量、on-policy 的<em>迭代式</em>偏好优化，把对齐建模成对一个偏好 oracle 求纳什均衡，是奖励模型 + PPO 与一次性 DPO 之外的第三条路。问题不在方法，在评测：<strong>当年没有任何办法让一个 7B 模型在综合能力上真的胜过 GPT-4</strong>。同期 Self-Rewarding Language Models 在 Llama 2 70B 上也公布了类似不现实的分数。这类结果是评测被过优化的产物，不是能力的证据。</figcaption>
+</figure>
+
+<p>判断标准其实很简单：<strong>这些论文如果放出了权重，模型在公开使用中并不流行</strong>——因为它们在一般使用下不够稳健。它们被调到了狭窄的测试集上，面对它们声称击败的那些大得多的前沿模型，真实场景里根本撑不住。这类「洞见有价值、结果被过度包装」的工作大量存在，恰恰让 RLHF 更难被理解。</p>
+
+<p>长度偏置泛滥到什么程度？<strong>AlpacaEval 和 WildBench 两个评测系统都内置了线性长度校正机制。</strong>这个补丁修的正是「靠加长来打败 GPT-4」的激励结构，让更短、更有用的模型也有机会赢。</p>
+
+<div class="box tip">
+<span class="box-title">长度校正是怎么做的</span>
+以 length-controlled AlpacaEval 为例，思路是：先用一个广义线性模型拟合「裁判偏好」，把它解释成三部分——<strong>模型身份</strong>（这是我们真正想要的量）、<strong>指令难度</strong>、<strong>两个回答的长度差</strong>；拟合完成后，把长度差<strong>反事实地设为 0</strong>，重新算胜率。得到的就是「如果两边一样长，这个模型还能赢多少」。这个做法把长度从一个<em>可利用的漏洞</em>变成了一个<em>被显式建模并扣除的协变量</em>。
+</div>
+
+<h3>自己动手做长度诊断</h3>
+
+<p>你不需要等评测方给你校正版本。下面这段代码是最小可用的长度去偏诊断：对一批成对的裁判判决，拟合一个只含「模型身份」和「长度差」的逻辑回归，然后看把长度差置零后胜率变成多少。</p>
+
+<pre><code>import numpy as np
+from sklearn.linear_model import LogisticRegression
+
+# wins[i] = 1 表示候选模型在第 i 个 prompt 上赢了基线
+# len_a[i], len_b[i] 是候选/基线回答的 token 数
+delta = np.log(len_a) - np.log(len_b)      # 用 log 长度差，尺度更稳
+X = np.stack([np.ones_like(delta), delta], axis=1)
+
+clf = LogisticRegression(fit_intercept=False).fit(X, wins)
+b_model, b_len = clf.coef_[0]
+
+raw_wr = wins.mean()
+# 反事实：把长度差置零，只保留模型身份项
+lc_wr  = 1.0 / (1.0 + np.exp(-b_model))
+
+print(f"原始胜率      {raw_wr:.3f}")
+print(f"长度控制胜率  {lc_wr:.3f}")
+print(f"长度系数      {b_len:.3f}  (&gt;0 说明裁判确实偏爱长回答)")
+print(f"收益中被长度解释的比例  {1 - (lc_wr - .5) / (raw_wr - .5):.1%}")</code></pre>
+
+<p>用法：在 SFT checkpoint 和 DPO checkpoint 上各跑一次。<strong>如果 <code>lc_wr</code> 相比 <code>raw_wr</code> 塌回到 0.5 附近，那次训练买到的基本就是 chattiness。</strong>这也是判断一个新方法是否值得跟进的最快过滤器。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区：榜单上那个模型和你下载的那个是同一个吗</span>
+<p>2025 年 4 月 Meta 发布 Llama 4，头条是 Maverick 以 <strong>ELO 1417 拿下 Chatbot Arena 第 2 名</strong>——脚注写着这是「一个实验性的 chat 版本」。榜单上那个模型<strong>不是发布出来的那个模型</strong>：它是一个针对 Arena 投票者调过的变体，回答长、塞满 emoji、无止境地热情。同一个名字，在 LMArena 上和在其它所有 API 供应商那里行为差别巨大。发布版的 Maverick 是个还行的模型、语气也正常；当真正的模型后来被排名时，落到了榜单相当靠后的位置，LMArena 随后修改了政策。</p>
+<p>这件事的教训不是「某家公司作弊」，而是：<strong>一旦某个评测成为足够重要的目标，就一定会出现专门针对它优化的模型变体。</strong>这是古德哈特定律作用在<em>组织</em>而不是<em>梯度</em>上的版本——而且它证明了即便是真人盲测的 Arena，也是可以被 chattiness 定向优化的。</p>
+</div>
+</section>
+
+<section>
+<h2>6. 批评在什么条件下是对的</h2>
+
+<p>一份只做辩护的附录没有价值。下面把「RLHF 退化成纯文风」这件事的<strong>触发条件</strong>尽量列全——这些条件同时也是一张检查清单：如果你的项目命中了其中几条，那么批评者说的就是你。</p>
+
+<h3>触发条件清单</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>条件</th><th>为什么会导致退化</th><th>缓解方向</th></tr></thead>
+<tbody>
+<tr><td><strong>在反馈循环里跑偏好方法</strong>（用模型自己的输出反复生成偏好数据再训）</td><td>模型自身的表层偏好被逐轮放大，几轮之后数据里只剩格式差异</td><td>每轮换 judge、混入人类数据、限制轮数</td></tr>
+<tr><td><strong>偏好数据量相对能力过量</strong></td><td>信号早已被榨干，后续 step 全部用于挖掘 RM 的漏洞</td><td>按 dev 集早停，而不是按数据跑完</td></tr>
+<tr><td><strong>RM 训练数据自带强长度偏置且未纠正</strong></td><td>$\alpha$ 大，策略只需加长即可涨分</td><td>长度平衡采样、长度惩罚、长度去偏的 RM</td></tr>
+<tr><td><strong>KL 系数 $\beta$ 过小或没有 KL 约束</strong></td><td>策略可以任意远离参考模型，直奔 RM 的极值点</td><td>调大 $\beta$（见<a href="ch15.html">第 15 章</a>）</td></tr>
+<tr><td><strong>只用 LLM-as-a-judge 分数做 checkpoint 选择</strong></td><td>选择准则本身就偏爱 chattiness，等于把过优化选出来</td><td>把 GSM8K/HumanEval/IFEval 放进选择准则</td></tr>
+<tr><td><strong>模型较小</strong></td><td>可利用的真实能力少，涨分的最短路径几乎必然是表层特征</td><td>降低对小模型「聊天分数超越大模型」的期待</td></tr>
+<tr><td><strong>不做长度控制就宣布胜利</strong></td><td>看不见问题就以为没有问题</td><td>第 5 节的那段诊断代码</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>退化的曲线形状</h3>
+
+<p>这件事在训练曲线上不是突变，是<strong>渐变加交叉</strong>。典型的 DPO 或 PPO 运行会呈现这样一组曲线：</p>
+
+<ul>
+<li><strong>训练奖励 / 隐式奖励间隔</strong>：单调上升，从头涨到尾——所以它对判断何时该停毫无用处。</li>
+<li><strong>LLM 裁判聊天分数</strong>：先快速上升，然后缓慢上升或走平。</li>
+<li><strong>平均回复长度</strong>：几乎与训练奖励同步单调上升。</li>
+<li><strong>GSM8K / HumanEval</strong>：先小幅上升或持平，某个点之后<strong>开始下降</strong>。</li>
+</ul>
+
+<p>关键是<strong>那个交叉点通常出现在聊天分数还在涨的时候</strong>。如果你的 checkpoint 选择只看聊天分数，你必然会选到交叉点之后的模型——不是因为你不小心，而是因为你的选择准则就是这么定义的。这与<a href="ch14.html">第 14 章</a>里 Gao 等人的过优化缩放律是同一个形状：代理指标持续上升，真实指标见顶回落。</p>
+
+<div class="box warn">
+<span class="box-title">注意：DPO 不是免疫的</span>
+一个常见的误解是「没有奖励模型就没有过优化」。DPO 把奖励模型隐式化了，但那个隐式奖励 $\beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$ 同样是代理，同样可以被推到偏好数据支撑不到的区域。<strong>直接对齐方法照样过优化</strong>，只是它把权衡变得更容易定位——因为超参更少、曲线更干净（详见<a href="ch14.html">第 14 章</a>）。
+</div>
+
+<h3>算法层面的补丁</h3>
+
+<p>除了早停和 checkpoint 选择，还有一类做法是<strong>直接把长度写进目标函数</strong>。最直接的是在奖励里减一个与长度成正比的惩罚：</p>
+
+$$
+r'(x,y) \;=\; r_\theta(x,y) \;-\; \lambda\,\ell(y)
+$$
+
+<p>在 DPO 上的对应物是 <strong>R-DPO</strong>（Disentangling Length from Quality in DPO）：在 DPO 损失里给 chosen 和 rejected 各加一个正比于自身长度的正则项，使得「更长」这一件事本身不再能降低损失。本附录开头那个 Tülu 3 的对照例子，用的就是<strong>长度受控的 DPO</strong>（length-controlled DPO）——这也是为什么它的 DPO 版虽然变长了，但没有长到荒谬。</p>
+
+<pre><code># 长度惩罚版的序列级奖励（可直接接在第 6 章的 PPO/GRPO 优势计算前）
+# lam 的量级：让 lam * 平均长度 大约等于奖励标准差的 10%~30%
+def length_penalized_reward(reward, resp_len, lam=0.0):
+    # reward:   [B]  奖励模型给出的序列级分数
+    # resp_len: [B]  每条 completion 的 token 数（不含 prompt）
+    return reward - lam * resp_len.float()
+
+# 更稳的做法：先在 batch 内做长度分组标准化，避免 lam 随任务尺度漂移
+def length_debiased_reward(reward, resp_len, n_bins=4):
+    order = resp_len.argsort()
+    out = reward.clone()
+    for chunk in order.chunk(n_bins):          # 按长度分成 n_bins 组
+        r = reward[chunk]
+        out[chunk] = (r - r.mean()) / (r.std() + 1e-6)
+    return out                                  # 组内比较，长度不再是可利用维度</code></pre>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+这类补丁有用，但<strong>不要指望它们解决问题</strong>。长度只是最容易被看见的那个表层特征；把长度堵死之后，优化压力会转移到下一个最容易的维度——加粗的密度、emoji、开场白的热情程度、无条件的赞同。<strong>你不可能把所有表层特征都枚举出来加惩罚项。</strong>真正的杠杆仍然是<a href="ch15.html">第 15 章</a>那些正则化手段，加上一个足够宽、包含不吃排版的客观指标的评测套件。
+</div>
+
+<h3>把结论说清楚</h3>
+
+<p>所以，「RLHF 只是文风」这个批评在下面这个精确的意义上<strong>是对的</strong>：</p>
+
+<blockquote>
+<p>当偏好训练被推过过优化的拐点，模型确实会以牺牲数学、代码等客观能力为代价，换取排版、长度和语气上的表层收益；此时它在 LLM 裁判评测上的提升<strong>基本可以被长度和格式完全解释</strong>。</p>
+</blockquote>
+
+<p>而它<strong>不对</strong>的地方在于：这描述的是一种<strong>失败模式</strong>，不是这项技术的本质。下一节给出反面证据。</p>
+</section>
+
+<section>
+<h2>7. 反证：做对了的偏好训练确实提升真能力</h2>
+
+<p>「只是风格」这个批评是被认真做的开源模型用数字逐步驳倒的——虽然只是<strong>部分</strong>驳倒。之所以是开源模型完成了这件事，原因很简单：只有它们同时公开了 SFT checkpoint、偏好训练后的 checkpoint，以及两者在<strong>同一套完整评测</strong>上的分数。闭源模型的技术报告只给最终数字，你无法把偏好训练这一步单独摘出来看。</p>
+
+<figure>
+<img src="images/tulu3.png" alt="Tülu 3 后训练配方：数据策划、SFT、DPO、RLVR 四个阶段与目标能力清单">
+<figcaption>Tülu 3 把后训练拆成可单独评测的四段，并在每一段之间跑同一套覆盖数学、代码、指令跟随、知识、安全的评测。这个设计本身就是对「只是风格」的回应方式：<strong>要证伪一个关于「偏好训练改变了什么」的断言，你必须能把偏好训练那一步隔离出来测。</strong>关键结果是——DPO 阶段既提升了 chattiness，也在数学、代码、指令跟随上超过了 SFT checkpoint。</figcaption>
+</figure>
+
+<h3>三份独立的报告说了同一件事</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>配方</th><th>偏好训练阶段</th><th>报告的效果</th></tr></thead>
+<tbody>
+<tr><td><strong>Tülu 3</strong>（2024）</td><td>长度受控 DPO，位于 SFT 与 RLVR 之间</td><td>chattiness 提升，<strong>同时</strong>数学、代码、指令跟随超过 SFT checkpoint</td></tr>
+<tr><td><strong>Olmo 3</strong>（2025）</td><td>大规模聊天训练 + DPO</td><td>报告了同类的全谱系提升；并显式按数学/代码/推理分数而非聊天分数选 checkpoint</td></tr>
+<tr><td><strong>SmolLM 3</strong>（2025）</td><td>DPO</td><td>同样报告 RLHF 阶段带来跨评测套件的广谱提升</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>三个不同机构、不同规模、不同数据的配方，报告了同一个方向的结论。这在实证上足以否定强版本的肤浅对齐假说：<strong>偏好训练不是只在改格式，它在不吃排版的客观指标上也有正贡献。</strong></p>
+
+<h3>为什么偏好训练能提升客观能力</h3>
+
+<p>这件事需要一个机制解释，否则容易被当成运气。至少有三条通路：</p>
+
+<ul>
+<li><strong>偏好数据里含有正确性信号。</strong>当两个回答一对一错时，标注员（或 LLM 裁判）绝大多数时候会选对的那个。于是「chosen vs rejected」这个 1 bit 里，除了风格差异，还打包了<strong>一部分正确性差异</strong>。RM 学到的方向因此不是纯格式的。</li>
+<li><strong>on-policy 采样 + 排序本质上是拒绝采样的软化版。</strong>从当前策略采样若干条、按偏好排序、然后把概率质量往排前面的挪——这与<a href="ch09.html">第 9 章</a>的拒绝采样在做同一件事，只是拒绝采样用硬阈值，偏好方法用梯度。而拒绝采样对能力的提升从来没有人质疑过。</li>
+<li><strong>指令跟随本身就是一项能力。</strong>IFEval 这类基准考的是「用户说了『用三段话回答』你有没有照做」，它是程序化校验的，刷不动。偏好训练在这上面的提升是<strong>纯增益</strong>——而这项能力恰好长得最像「风格」。这大概是整场争论里最反讽的一点：<strong>被指为「只是风格」的那部分改变，正是能被客观测量为能力提升的那部分。</strong></li>
+</ul>
+
+<div class="box key">
+<span class="box-title">论证的落点</span>
+<p>把前面所有材料收成一条：<strong>风格与能力不是两个可以分开测量的量，而是同一个训练过程在不同评测上的投影。</strong></p>
+<ul>
+<li>在 <strong>AlpacaEval</strong> 上，这个过程的投影几乎全是风格——所以那里的分数不可尽信。</li>
+<li>在 <strong>IFEval</strong> 上，同一个过程的投影是「服从指令的能力」——而它刷不动。</li>
+<li>在 <strong>GSM8K</strong> 上，投影可能是正的（正确性信号 + 拒绝采样效应）也可能是负的（过优化），取决于你停在曲线的哪一点。</li>
+</ul>
+<p>因此，「RLHF 是不是只是风格」这个问题<strong>没有唯一答案</strong>；有答案的问题是：<strong>你这次训练，在哪些指标上涨了、在哪些上掉了、长度控制之后还剩多少。</strong></p>
+</div>
+
+<h3>时代已经把这个问题改写了</h3>
+
+<p>还有一件事让这场争论在今天听起来有点陈旧：<strong>现代后训练的重心早就不只是偏好训练了。</strong></p>
+
+<p>在<a href="ch07.html">第 7 章</a>讲的可验证奖励强化学习（RLVR）范式里，RL 阶段直接对着<strong>答案对不对、单元测试过不过</strong>优化。这里没有奖励模型可言，没有 LLM 裁判可以讨好，长度和 emoji 拿不到任何奖励——DeepSeek-R1 这类模型在数学和代码上的巨大提升，来自的正是这种 RL。<strong>说「RLHF 只改风格」，在 2023 年是一个关于偏好训练边界的合理怀疑；放在 2026 年，它连讨论对象都找错了。</strong></p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断：诚实的回顾</span>
+RLHF 的恶名是<strong>靠风格上的失败挣来的</strong>——那些油腻、冗长、谄媚、动不动拒答的模型，配得上当年收到的每一句嘲讽。但同样的工具，小心使用，现在是现代后训练的核心。看看后训练走了多远。真正该保留的教训不是「RLHF 好」或「RLHF 坏」，而是：<strong>任何时候有人拿一个 LLM 裁判分数向你证明某件事，先问长度控制了没有。</strong>
+</div>
+</section>
+
+<section>
+<h2>本章小结</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>命题</th><th>结论</th><th>证据</th></tr></thead>
+<tbody>
+<tr><td>RLHF 只改风格不改能力</td><td><strong>部分对，但作为整体判断是错的</strong></td><td>Tülu 3 / Olmo 3 / SmolLM 3 的 DPO 阶段在数学、代码、IF 上同步提升</td></tr>
+<tr><td>风格是「肤浅的」</td><td><strong>错</strong>——呈现方式承载真实的使用价值</td><td>同一 base 的 SFT vs DPO 对照；Llama 3 Instruct 的 Arena 排名被归因于人格</td></tr>
+<tr><td>聊天评测的提升 = 能力提升</td><td><strong>错</strong>——AlpacaEval/MT-Bench 极易被 chattiness 刷</td><td>DNO、Self-Rewarding 的「7B 击败 GPT-4」无人采用</td></tr>
+<tr><td>偏好训练一定损害数学/代码</td><td><strong>错</strong>——但在循环里跑或数据过量时确实会</td><td>Qwen 2023 报告的退化 vs Tülu 3 的同步提升</td></tr>
+<tr><td>长度增加 = 灌水</td><td><strong>不一定</strong>——要看增量是否携带信息</td><td>Starling Beta：长度增加且 Arena 上升 10 位</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>一页速查：区分「真提升」与「纯文风」</h3>
+
+<ul>
+<li><strong>先做长度控制</strong>。用 length-controlled AlpacaEval，或者自己做长度分桶配对比较。收益消失大半 ⇒ chattiness。</li>
+<li><strong>看不看脸的指标</strong>。GSM8K/MATH、HumanEval/MBPP、IFEval——这些不靠 LLM 裁判、不吃排版。DPO 之后这些不掉甚至涨，才叫真提升。</li>
+<li><strong>做格式剥离对照</strong>。把回答的 markdown 结构去掉再送裁判，看分数掉多少。掉得越多，说明分数越依赖排版。</li>
+<li><strong>看有没有人真的在用</strong>。榜单第一但模型权重下载后没人留下来，是最强的负面信号。</li>
+<li><strong>checkpoint 选择要显式表态</strong>。你是按聊天分数选，还是按数学/代码分数选？Olmo 3 选了后者，并把这个决定写进了报告。</li>
+</ul>
+
+<h3>该记住的一句话</h3>
+
+<p>RLHF 的恶名是靠风格上的<strong>失败</strong>挣来的——过优化产出的那些油腻、冗长、谄媚的输出，确实配得上「只是风格」这个评价。但同样的工具，小心使用、配上正确的评测和 checkpoint 选择，现在是<strong>现代后训练的核心</strong>。把「RLHF 只是风格」当成 2026 年的技术判断，是拿 2023 年的失败案例当结论。</p>
+</section>
+
+<section>
+<h2>延伸阅读</h2>
+
+<h3>「只是风格」这个论点本身</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2305.11206">LIMA: Less Is More for Alignment (2023)</a> — 肤浅对齐假说的出处。读它是为了理解这个批评最强的学术版本长什么样，而不是它的网络简化版。</li>
+<li><a href="https://arxiv.org/abs/2411.15124">Tülu 3 (2024)</a> — 本附录对照例子的来源模型；同时是「DPO 阶段同步提升数学/代码/IF」这一反证的主要出处。</li>
+<li><a href="https://arxiv.org/abs/2512.13961">Olmo 3 (2025)</a> — 明确记录了「按数学/代码/推理分数而不是 LLM-judge 聊天分数选 checkpoint」的决定，是本附录的现代实践样本。</li>
+<li><a href="https://huggingface.co/blog/smollm3">SmolLM 3 (2025)</a> — 另一个报告 RLHF 阶段全谱系提升的开放配方。</li>
+</ul>
+
+<h3>长度偏置与评测被刷</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2310.03716">A Long Way To Go: Investigating Length Correlations in RLHF (2023)</a> — 系统量化 RLHF 收益中有多少可以用长度解释，是「先控长度再看收益」这条法则的实证基础。</li>
+<li><a href="https://arxiv.org/abs/2404.04475">Length-Controlled AlpacaEval (2024)</a> — 长度校正的具体做法；做任何 LLM-as-a-judge 流水线都应该先读这篇。</li>
+<li>Disentangling Length from Quality in Direct Preference Optimization (ACL Findings 2024) — R-DPO，把长度惩罚直接写进 DPO 目标，是「在算法层面而不是评测层面修长度」的代表作。</li>
+<li><a href="https://arxiv.org/abs/2404.03715">Direct Nash Optimization (2024)</a> — 本附录那张图的出处。方法本身正经，值得读的是它如何示范了评测被过优化时的样子。</li>
+<li><a href="https://arxiv.org/abs/2401.10020">Self-Rewarding Language Models (2024)</a> — 同类问题的另一个案例：想法重要，分数不可尽信。</li>
+</ul>
+
+<h3>做对了的样子</h3>
+<ul>
+<li>Starling-7B: Improving Helpfulness and Harmlessness with RLAIF (COLM 2024) — k-wise 奖励模型 + PPO，Arena 上升 10 位、长度增加但增加得有用。「长度增加」和「长度膨胀」的分界线样本。</li>
+<li>Unpacking DPO and PPO: Disentangling Best Practices for Learning from Preference Feedback (NeurIPS 2024) — DPO/PPO 之争的可信实证对照，本附录「聊天分数与真实性能的平衡」一节的技术依据。</li>
+<li><a href="https://arxiv.org/abs/2309.16609">Qwen Technical Report (2023)</a> — 那句被反复引用的坦白就在这里，是这个权衡最早的公开记录之一。</li>
+<li><a href="https://arxiv.org/abs/2407.21783">The Llama 3 Herd of Models (2024)</a> — Instruct 版本的 Arena 表现被广泛归因于人格与简洁，是「风格即价值」的正面案例。</li>
+<li><a href="https://rlhfbook.com/library">rlhfbook.com/library</a> — 本书配套的对照补全库：三组 SFT → DPO 模型对、16 个共享 prompt，自己翻一遍比读十篇论文更能建立直觉。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="appendix-a.html"><span class="dir">← 上一章</span>附录 A · 术语与定义</a>
+  <a class="nxt" href="appendix-c.html"><span class="dir">下一章 →</span>附录 C · 实践问题</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

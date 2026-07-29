@@ -1,0 +1,52 @@
+# HW4 · DPO —— 适配 16GB 显卡（且部分显存被其它进程占用）的配置
+#
+# 与上游 configs/dpo.yaml 的两处关键差异：
+#
+# 1) **必须显式写 ref_model_name**。上游 Config.__post_init__ 里
+#        if self.ref_model_name is None: self.ref_model_name = self.model_name
+#    在 Config() 构造时就跑完了，而 train.py 的 main_cli 是在构造之后才用
+#    setattr 覆盖 model_name 的，__post_init__ 不会重跑。
+#    结果：命令行传 `--model_name X` 时，参考模型会**静默停留在默认的
+#    allenai/OLMo-2-0425-1B-SFT**，与 policy 分词器都不一致，算出来的
+#    log-ratio 毫无意义。而且 train.py 压根没有 --ref_model_name 这个参数。
+#    → 换模型时一律走 YAML（这条路径 Config(**dict) 会用正确的 model_name
+#      触发 __post_init__），并且把 ref_model_name 写死。
+#
+# 2) 模型换成 360M、序列 512、开梯度检查点。上游默认的 OLMo-2-1B 要同时驻留
+#    policy 和 reference 两份权重，在约 6.9GB 可用显存下必 OOM。
+
+# Model —— 两行必须一致
+model_name: HuggingFaceTB/SmolLM2-360M-Instruct
+ref_model_name: HuggingFaceTB/SmolLM2-360M-Instruct
+
+# Algorithm
+loss: dpo
+beta: 0.1
+
+# Dataset
+dataset_name: argilla/ultrafeedback-binarized-preferences-cleaned
+dataset_split: train
+max_samples: 4000
+max_length: 512
+
+# Training
+learning_rate: 2.0e-5
+num_epochs: 1
+batch_size: 2
+gradient_accumulation_steps: 8   # 有效 batch = 16
+warmup_ratio: 0.1
+max_grad_norm: 1.0
+
+# Hardware
+gradient_checkpointing: true
+bf16: true
+
+# Logging
+wandb_project: null
+log_every: 10
+
+# Output
+output_dir: ./outputs
+save_model: false
+
+seed: 42

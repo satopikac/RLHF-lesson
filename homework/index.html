@@ -1,0 +1,396 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>配套作业 · 六个可在单卡上跑完的后训练实验 — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="../assets/style.css">
+<script src="../assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="../assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="../index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; Nathan Lambert</div>
+  <div class="eyebrow">HOMEWORK</div>
+  <h1>配套作业</h1>
+  <p class="subtitle">六个可以在一张消费级显卡上跑完的后训练实验。目的不是训出好模型，是亲眼看到书里描述的那些现象——以及那些书里没写、只有真跑一遍才会撞上的坑。</p>
+  <div class="meta">
+    <span>来源：第 4、5、6、8、9、12 章末尾的 Suggested Experiments</span>
+    <span>参考实现：<a href="https://github.com/natolambert/rlhf-book/tree/main/code">rlhf-book/code</a></span>
+    <span>实测记录：<code>homework/RESULTS.md</code></span>
+  </div>
+</header>
+
+<section>
+<h2>0. 这套作业是从哪来的</h2>
+
+<p><strong>《RLHF Book》原本是没有习题的。</strong>它最初是一本纯文本的技术手册，讲清楚 Bradley-Terry 怎么推、PPO 的 clip 在语言模型上到底裁掉了什么、DPO 的闭式解怎么来的。习题是后来才加进去的：作者在书的配套仓库里维护了一个 <code>code/</code> 目录，里面是一组刻意写得很小、很可读的参考实现（SFT、奖励模型、策略梯度、直接对齐、拒绝采样、自蒸馏），然后回到正文，在<strong>第 4、5、6、8、9、12 章的末尾</strong>各补了一节 <em>Suggested Experiments</em>，把「读到这里你应该去跑什么」写死成具体命令。</p>
+
+<p>这个顺序值得注意：不是先设计习题再配代码，而是先有一套能跑的最小实现，再从中挑出「跑完能看见某个书里讲过的现象」的那几个，写成练习。所以这些练习有一个共同特征——<strong>它们的验收标准不是最终指标，而是某个可观察的现象</strong>。SFT 那一题要你看的是「base 模型从胡乱续写变成答完就停」，不是 loss 降到多少；策略梯度那一题要你看的是「同一个 prompt 的一组 rollout 里有没有对错混杂」，不是奖励曲线的绝对高度；拒绝采样那一题要你把每个「用奖励模型选样」的配置和它对应的「随机选样」对照组放一起读，而不是看单个数字好不好看。</p>
+
+<div class="box key">
+<span class="box-title">这六组作业与本站章节的对应</span>
+<ul>
+<li><strong>HW1 → <a href="../ch04.html">第 4 章 指令微调</a></strong>：在 No Robots 上 SFT 一个 base 模型，看 base→assistant 的形态转变。</li>
+<li><strong>HW2 → <a href="../ch05.html">第 5 章 奖励建模</a></strong>：在 UltraFeedback 上训一个 Bradley-Terry 偏好奖励模型。</li>
+<li><strong>HW3 → <a href="../ch06.html">第 6 章 策略梯度</a></strong>：在 <code>spell_backward</code> 这个程序化任务上跑 GRPO。</li>
+<li><strong>HW4 → <a href="../ch08.html">第 8 章 直接对齐算法</a></strong>：在 UltraFeedback 上跑 DPO，读 margin / accuracy / chosen / rejected 四条曲线。</li>
+<li><strong>HW5 → <a href="../ch09.html">第 9 章 拒绝采样</a></strong>：GSM8K 上生成 → 打分 → 选样 → 再 SFT 的完整流水线，配随机选样对照组。</li>
+<li><strong>HW6 → <a href="../ch12.html">第 12 章 合成数据与蒸馏</a></strong>：SDPO 自蒸馏，模型给自己当老师。</li>
+</ul>
+</div>
+
+<p>本站的这三组作业页面（以及后续几组）在上游练习的基础上多做了一件事：<strong>把它们在一台真实的、显存还被别的进程占着的消费级机器上跑通，并把跑出来的数字原样记下来</strong>。记录在仓库里的 <code>homework/RESULTS.md</code>，作业页面里出现的每一个实验数字都出自那里。这件事之所以有意义，是因为上游的默认配置假设你有一台 DGX Spark（约 120 GiB 统一内存），而绝大多数读者手上只有一张 16 GB 甚至 8 GB 的卡——中间要改哪些东西、改完还能不能看到同一个现象，是练习本身没写、但你一定会遇到的部分。</p>
+
+<div class="box warn">
+<span class="box-title">关于「实测」二字的边界</span>
+<p>下面所有标了「实测」的数字，都来自本机的一次实际运行，样本量小、只跑了一个种子。它们足以说明<strong>某个现象存在</strong>（比如 SFT 的 loss 和生成质量脱钩、DPO 对学习率极其敏感），但<strong>不足以支持任何定量结论</strong>，更不能用来推翻文献。RLHF 是一个复现性很差的领域，这一点在<a href="../index.html">首页</a>和<a href="../appendix-c.html">附录 C</a> 里反复强调过。六组作业里有三组在本次会话中<strong>没有运行</strong>，页面上会明确标出，不会给任何编造的数字。</p>
+</div>
+</section>
+
+<section>
+<h2>1. 环境准备</h2>
+
+<p>上游代码用 <a href="https://docs.astral.sh/uv/">uv</a> 管依赖，要求 Python 3.12+。标准流程只有两条命令：</p>
+
+<pre><code>cd _src/code/
+uv sync</code></pre>
+
+<p>Ubuntu / Debian 上如果 <code>uv sync</code> 在编译原生依赖时挂掉，先补一下构建工具：<code>sudo apt install -y build-essential python3-dev</code>。Flash Attention 默认<strong>不装</strong>（<code>uv sync --extra flash</code> 才装），因为它对硬件和 CUDA 版本挑剔；不装也完全能跑，代码会自动退回 PyTorch 的 SDPA 实现。在 16 GB 级别的小模型实验上，这点速度差异不值得为之折腾编译。</p>
+
+<h3>跑之前先做一次三行自检</h3>
+
+<p><code>uv sync</code> 成功、<code>torch.cuda.is_available()</code> 返回 <code>True</code>，<strong>并不代表你的 GPU 真的能跑</strong>。下面这段是所有实验开始前唯一值得花 10 秒钟做的事：</p>
+
+<pre><code>import torch
+print(torch.__version__)                        # 版本 + CUDA 后缀
+print(torch.cuda.get_device_capability(0))      # 你的卡的算力，如 (12, 0)
+print(torch.cuda.get_arch_list())               # 这个 torch 轮子编译进了哪些架构</code></pre>
+
+<p>关键是把后两行<strong>对照着读</strong>：如果 <code>get_device_capability(0)</code> 返回 <code>(12, 0)</code>，而 <code>get_arch_list()</code> 里没有 <code>sm_120</code>，那么这套环境在你这张卡上是废的，只是它要等到第一次真正启动 CUDA kernel 时才会告诉你。</p>
+
+<h3>实测踩到的坑：cu126 轮子跑不了 RTX 50 系</h3>
+
+<p>上游 <code>code/pyproject.toml</code> 给 x86_64 Linux 钉的是 <strong>cu126</strong> 轮子：</p>
+
+<pre><code>torch = [{ index = "pytorch-cu126", marker = "platform_system == 'Linux' and platform_machine == 'x86_64'" }]</code></pre>
+
+<p><code>uv sync</code> 按这条规则装出来的是 <code>torch 2.13.0+cu126</code>，它的 <code>torch.cuda.get_arch_list()</code> 是：</p>
+
+<pre><code>['sm_50', 'sm_60', 'sm_70', 'sm_75', 'sm_80', 'sm_86', 'sm_90']</code></pre>
+
+<p><strong>不含 <code>sm_120</code></strong>。而本机的 RTX 5080 是 Blackwell 架构，compute capability 为 12.0。于是运行时报：</p>
+
+<pre><code>NVIDIA GeForce RTX 5080 with CUDA capability sm_120 is not compatible with the current PyTorch installation.
+torch.AcceleratorError: CUDA error: no kernel image is available for execution on the device</code></pre>
+
+<div class="box pitfall">
+<span class="box-title">这个坑最坏的地方：<code>is_available()</code> 会骗你</span>
+<p>实测确认：在这种「驱动正常、卡也认得出来、只是没编译对应架构的 kernel」的状态下，<code>torch.cuda.is_available()</code> 返回 <strong><code>True</code></strong>，<code>torch.cuda.device_count()</code> 也正常。<code>.to(device)</code> 甚至能成功——因为搬运显存不需要计算 kernel。只有真正做第一次矩阵乘法时才会崩。</p>
+<p>结果就是：你以为环境没问题，模型加载、数据处理、tokenizer 全跑完，直到第一个 forward 才炸。定位方法只有一条——<strong>比对 <code>get_device_capability(0)</code> 与 <code>get_arch_list()</code></strong>，不要相信 <code>is_available()</code>。</p>
+</div>
+
+<h3>修复：强制重装 cu128 轮子</h3>
+
+<pre><code>uv pip install --index-url https://download.pytorch.org/whl/cu128 --reinstall-package torch torch</code></pre>
+
+<p>装完是 <code>torch 2.11.0+cu128</code>，<code>get_arch_list()</code> 变成：</p>
+
+<pre><code>['sm_75', 'sm_80', 'sm_86', 'sm_90', 'sm_100', 'sm_120']</code></pre>
+
+<p>含 <code>sm_120</code>，矩阵乘法通过，后面所有实验正常跑完。注意版本号是<strong>降</strong>了（2.13.0 → 2.11.0）——cu128 那条索引线上当时的可用版本就是它，这不影响任何一个作业。</p>
+
+<div class="box warn">
+<span class="box-title"><code>--reinstall-package</code> 不能省</span>
+<p>如果写成 <code>uv pip install --index-url https://download.pytorch.org/whl/cu128 torch</code>（不带 <code>--reinstall-package</code>），uv 会认为「<code>torch</code> 这个需求已经被满足了」而直接跳过，输出一行 <code>Checked 1 package</code> 就结束，环境纹丝不动。版本约束里没有 CUDA 后缀这一维，uv 无从知道你想换的是构建变体而不是版本。<strong>必须显式强制重装。</strong></p>
+</div>
+
+<h3>关掉 W&amp;B，同时留下逐步指标</h3>
+
+<p>上游脚本默认往 Weights &amp; Biases 打点。不想联网可以 <code>export WANDB_MODE=disabled</code>，或者用各模块自带的开关（奖励模型是 <code>--no-wandb</code>，SFT / DPO 是在 YAML 里设 <code>wandb_project: null</code>）。</p>
+
+<p>但这里有个副作用：<strong>训练脚本把每步指标全交给了 <code>wandb.log</code>，控制台只在阶段末尾打印 loss 和 accuracy</strong>。关掉 W&amp;B 就等于把 <code>margins</code>、<code>chosen_rewards</code>、<code>rejected_rewards</code>、逐步 <code>val/*</code> 这些最值得看的曲线全丢了。本仓库为此写了一个不改上游代码的包装器 <code>homework/tools/run_with_metrics.py</code>：它在导入训练模块之前，把 <code>wandb.log</code> 换成一个「先写 JSONL、再原样转发」的版本，于是 <code>WANDB_MODE=disabled</code> 下也能拿到完整的逐步指标。</p>
+
+<pre><code>METRICS_JSONL=logs/metrics_sft_360m.jsonl \
+  python homework/tools/run_with_metrics.py instruction_tuning.train \
+  --config homework/hw1-sft/sft_smol360m.yaml</code></pre>
+
+<p>效果等价于 <code>python -m instruction_tuning.train --config ...</code>，只是多落一份指标文件。实现上有一个细节值得一提：<code>wandb.init()</code> 会把模块级的 <code>wandb.log</code> 重新绑定到本次 run 上，所以在 <code>init</code> <em>之前</em>打的补丁会被覆盖掉——包装器因此把 <code>wandb.init</code> 也包了一层，等它返回后再补一次。这类「monkey patch 被框架自己覆盖」的问题在改造别人的训练脚本时非常常见。</p>
+</section>
+
+<section>
+<h2>2. 六组作业</h2>
+
+<p>顺序基本就是后训练流水线的执行顺序：先把 base 模型变成助手（HW1），再造一个能判好坏的奖励函数（HW2），然后是三条用它的路线——在线 RL（HW3）、绕开奖励模型的直接对齐（HW4）、最省事的拒绝采样（HW5），最后是让模型给自己当老师的自蒸馏（HW6）。每张卡上标了对应章节和当前状态。</p>
+
+<div class="unit-label">已跑通 · 有实测记录</div>
+<div class="cards">
+
+<a class="card" href="hw1-sft/">
+  <div class="card-num">HW1 · 第 4 章</div>
+  <div class="card-title">指令微调（SFT）</div>
+  <p class="card-desc">在 No Robots 上微调 SmolLM2-360M base，每 50 步打印一次固定 prompt 的生成。要看的不是 loss——本次实测 loss 全程在 2.0–2.4 之间震荡，没有单调下降，而同期生成质量发生了质变：从「重复刷屏永不停止」变成「答对了、会停了」。这是理解「SFT 该看什么指标」最直接的一次实验。</p>
+  <div class="card-tags">✓ 已跑通 · SmolLM2-360M · No Robots 4000 条 · 496 步</div>
+</a>
+
+<a class="card" href="hw2-rm/">
+  <div class="card-num">HW2 · 第 5 章</div>
+  <div class="card-title">奖励模型（Bradley-Terry）</div>
+  <p class="card-desc">在 UltraFeedback 上训偏好奖励模型，两组对照：135M 完全学不动（val 准确率 0.485，就是随机），360M 学到了但很弱（0.568）。同时看到两个典型现象——第二个 epoch 已在过拟合，以及 margin 一路上涨但准确率原地踏步。「margin 单独看会骗人」这句话在这里有实测证据。</p>
+  <div class="card-tags">✓ 已跑通 · 135M vs 360M 对照 · UltraFeedback</div>
+</a>
+
+<a class="card" href="hw4-dpo/">
+  <div class="card-num">HW4 · 第 8 章</div>
+  <div class="card-title">直接对齐（DPO）</div>
+  <p class="card-desc">同一份配置只改学习率的两组对照：5e-6 时 margin 末段才 +0.028、几乎没动；2e-5 时 margin 到 +0.203、准确率过半。<strong>照抄别人的学习率是 DAA 实验里最常见的失败原因。</strong>这组还顺带发现并复现了上游 <code>direct_alignment/config.py</code> 的一个真 bug：命令行换模型时参考模型会静默停留在默认值。</p>
+  <div class="card-tags">✓ 已跑通 · lr 对照 · 含上游 bug 复现</div>
+</a>
+
+</div>
+
+<div class="unit-label">已备好配置 · 本次未运行</div>
+<div class="cards">
+
+<a class="card" href="hw3-pg/">
+  <div class="card-num">HW3 · 第 6 章</div>
+  <div class="card-title">策略梯度（GRPO）</div>
+  <p class="card-desc">在 <code>spell_backward</code>（字符串反转）这个程序化任务上跑 GRPO，观察 <code>avg_correctness</code>、<code>avg_format</code>、<code>avg_binary</code>，以及最关键的一件事：同一个 prompt 的 rollout 组里有没有对错混杂——全对或全错的组对组相对更新几乎没有信号。<strong>本次未运行</strong>：上游默认基座 Qwen3-1.7B 的全参数训练加 rollout 缓存，远超本机剩余显存。</p>
+  <div class="card-tags">✗ 未运行 · 显存不足 · 需要更小的基座</div>
+</a>
+
+<a class="card" href="hw5-rs/">
+  <div class="card-num">HW5 · 第 9 章</div>
+  <div class="card-title">拒绝采样</div>
+  <p class="card-desc">GSM8K 上的完整流水线：批量生成 → 奖励模型打分 → 选样 → 再 SFT → 测 exact-match。四个配置构成两对「奖励选样 vs 随机对照」，要成对读——如果奖励选样赢不过它的随机基线，说明奖励模型在这个切片上没给出有用信号。<strong>本次未运行</strong>：需要先批量生成再打分，显存和时间预算都比前几组大。</p>
+  <div class="card-tags">✗ 未运行 · 生成+打分开销大 · 含随机对照组</div>
+</a>
+
+<a class="card" href="hw6-distill/">
+  <div class="card-num">HW6 · 第 12 章</div>
+  <div class="card-title">自蒸馏（SDPO）</div>
+  <p class="card-desc">模型给自己当老师：先在字符串反转任务上采一组 rollout，再让一个「看过同组正确答案」的自身副本给出更好的 next-token 目标，通过 top-K KL 蒸馏回学生。整组 rollout 全错的 prompt 直接跳过，所以每次更新都有示范可学。<strong>本次未运行</strong>：教师与学生双模型同时驻留，同样卡在显存上。</p>
+  <div class="card-tags">✗ 未运行 · 双模型驻留 · on-policy 蒸馏</div>
+</a>
+
+</div>
+
+<div class="box tip">
+<span class="box-title">先跑哪个</span>
+<p>如果只有一个下午，跑 <strong>HW1</strong> 和 <strong>HW4</strong>。HW1 让你第一次亲眼看到 base→assistant 的相变，这是整条流水线的地基；HW4 让你看到超参敏感性有多离谱，这是后训练实验里最费时间的那类问题。HW2 的价值有点特别——它是一个<strong>失败得很有教育意义</strong>的实验：两组配置都没能训出一个及格的奖励模型，而恰恰是这个失败暴露了「奖励建模对基座规模的要求比大多数人预期的高」。</p>
+</div>
+</section>
+
+<section>
+<h2>3. 实测结果汇总</h2>
+
+<p>下表把三组已跑通的实验压成一张表。<strong>所有数字都是本机单次运行的实测值</strong>，出自 <code>homework/RESULTS.md</code>；未运行的三组明确标注为「未运行」，不给任何数字。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>作业</th><th>基座</th><th>数据 / 规模</th><th>关键实测数字</th><th>状态</th></tr></thead>
+<tbody>
+<tr>
+<td><strong>HW1 · SFT</strong></td>
+<td>SmolLM2-360M（base）</td>
+<td>No Robots 4000 条<br>2 epoch，496 步</td>
+<td>loss：step 1 为 2.1035，step 99 为 1.9849（全程最低），末步 2.2383。<br>生成：step 0 重复刷屏永不停止；step 450 答对且会停，但仍带 <code>ikipedia</code> 类残留噪声</td>
+<td>✓ 已跑通</td>
+</tr>
+<tr>
+<td><strong>HW2 · RM（A 组）</strong></td>
+<td>SmolLM2-<strong>135M</strong></td>
+<td>UltraFeedback 2000 对<br>1 epoch</td>
+<td>最终 val 准确率 <strong>0.485</strong>，val margin 0.031，demo <strong>判错</strong></td>
+<td>✓ 已跑通</td>
+</tr>
+<tr>
+<td><strong>HW2 · RM（B 组）</strong></td>
+<td>SmolLM2-<strong>360M</strong></td>
+<td>UltraFeedback 5000 对<br>2 epoch</td>
+<td>最终 val 准确率 <strong>0.568</strong>，val margin 0.235，demo 判对。<br>epoch 汇总：训练 loss 0.7276→0.6502，val loss 0.7028→0.6963，val 准确率 0.558→0.558</td>
+<td>✓ 已跑通</td>
+</tr>
+<tr>
+<td><strong>HW4 · DPO（lr 5e-6）</strong></td>
+<td>SmolLM2-360M-Instruct</td>
+<td>UltraFeedback 4000 条<br>1 epoch，250 步，β=0.1</td>
+<td>末 25 步：loss 0.6835，accuracy 0.330，margin <strong>+0.02832</strong>；<br>全程 loss 范围 0.6353–0.7539，均值贴着 $\ln 2$</td>
+<td>✓ 已跑通</td>
+</tr>
+<tr>
+<td><strong>HW4 · DPO（lr 2e-5）</strong></td>
+<td>SmolLM2-360M-Instruct</td>
+<td>同上，仅改学习率</td>
+<td>末 25 步：loss <strong>0.6222</strong>，accuracy <strong>0.537</strong>，margin <strong>+0.20306</strong>；<br>chosen_rewards +0.20895，rejected_rewards +0.00583</td>
+<td>✓ 已跑通</td>
+</tr>
+<tr>
+<td><strong>HW3 · 策略梯度</strong></td>
+<td colspan="3">配置与说明已备好，<strong>本次会话中未实际运行</strong>——上游默认基座 Qwen/Qwen3-1.7B 的全参数训练加 rollout 缓存超出可用显存</td>
+<td>✗ 未运行</td>
+</tr>
+<tr>
+<td><strong>HW5 · 拒绝采样</strong></td>
+<td colspan="3">配置与说明已备好，<strong>本次会话中未实际运行</strong>——需要先批量生成再打分，显存与时间预算都更大</td>
+<td>✗ 未运行</td>
+</tr>
+<tr>
+<td><strong>HW6 · 自蒸馏</strong></td>
+<td colspan="3">配置与说明已备好，<strong>本次会话中未实际运行</strong>——教师与学生双模型驻留，受显存限制</td>
+<td>✗ 未运行</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<h3>三条能从这张表里直接读出来的结论</h3>
+
+<p><strong>一、SFT 的 loss 不是进度指标。</strong>HW1 那一行里，loss 从 2.1035 走到 2.2383，几乎没动甚至略升；而同一段时间里，模型从「无限重复 prompt」变成了「回答 Paris 并停下来」。如果你只盯着 loss，会得出「这次训练失败了」的结论。真正的信号在<strong>在环采样（in-loop generation）</strong>面板里。这也是上游把 <code>sample_every: 50</code> 写进默认配置的原因。</p>
+
+<p><strong>二、奖励建模对基座规模的要求，比「能生成通顺句子」高得多。</strong>135M 的模型能写出像样的句子，但在偏好判别上是 0.485——纯随机。同一份代码、同一个数据集，换到 360M 才爬到 0.568，仍然远低于书里提到的合格 RM 的 0.65–0.75。这解释了为什么工业界的奖励模型很少小于策略模型。</p>
+
+<p><strong>三、直接对齐算法的学习率不能照抄。</strong>HW4 的两行只差一个数量级的学习率，结果差了一个量级的 margin（+0.028 vs +0.203）。上游 <code>configs/dpo.yaml</code> 给 OLMo-2-1B 用的 5e-6，搬到 360M 上几乎不动。<strong>这不是「小模型学不动」，是「小模型需要更大的学习率」。</strong>HW1 的配置里把 lr 从上游的 5e-6 提到 2e-5，用的正是这条实测证据。</p>
+
+<div class="box pitfall">
+<span class="box-title">别把这些数字当基准</span>
+<p>0.568 的奖励模型准确率、+0.203 的 DPO margin，都是「在极小规模下勉强看见了学习信号」的水平，不是任何意义上的合格结果。它们的用途是<strong>确认现象存在</strong>与<strong>确认代码跑通了</strong>，不是用来和论文里的数字比较。每组作业只跑了一个种子，RLHF 的种子间方差足以吞掉这个量级的差异。</p>
+</div>
+</section>
+
+<section>
+<h2>4. 显存预算：为什么全部换成了 SmolLM2</h2>
+
+<h3>本次实验的硬件</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>项</th><th>实际情况</th></tr></thead>
+<tbody>
+<tr><td>GPU</td><td>2 × NVIDIA GeForce RTX 5080，各 16303 MiB</td></tr>
+<tr><td>驱动 / CUDA</td><td>580.126.20 / CUDA 13.0</td></tr>
+<tr><td><strong>实际可用显存</strong></td><td>另一个进程（RobotAgent）常驻占用 GPU0 约 <strong>8.35 GiB</strong>、GPU1 约 <strong>11.4 GiB</strong>；所有实验只能在 GPU0 剩余的<strong>约 6.9 GiB</strong> 内完成</td></tr>
+<tr><td>CPU 内存</td><td>125 GiB</td></tr>
+<tr><td>磁盘可用</td><td>约 890 GiB</td></tr>
+<tr><td>软件</td><td>Python 3.12，torch 2.11.0+cu128</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>「有两张 16 GB 的卡，但只能用其中一张的 6.9 GiB」——这个约束比它看上去更有代表性。共享服务器、跑着别的服务的工作站、云上被别人占了一半的实例，都是这个形状。它也正好落在一个尴尬的区间：<strong>比玩具大，比上游默认配置小</strong>。</p>
+
+<div class="box warn">
+<span class="box-title">本站没有逐实验的显存实测数字</span>
+<p><code>RESULTS.md</code> 记录的是「所有实验只能在约 6.9 GiB 内完成」这一条硬约束，<strong>没有逐个实验记录峰值显存占用</strong>，所以本页不会给出「HW1 占用 X GiB」这类数字。下面引用的分档估计来自上游 <code>code/</code> 的文档，是它给出的经验值，不是本机测量结果。</p>
+</div>
+
+<h3>上游默认配置为什么放不下</h3>
+
+<p>上游 <code>code/</code> 的文档给出的全参数微调显存分档（<strong>上游经验值，非本机实测</strong>）：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>模型规模</th><th>上游给的全参数微调估计</th><th>6.9 GiB 能否放下</th></tr></thead>
+<tbody>
+<tr><td>0.6B</td><td>约 4–6 GB</td><td>勉强，几乎没有余量</td></tr>
+<tr><td>1.7B</td><td>约 10–15 GB</td><td>放不下</td></tr>
+<tr><td>3B</td><td>约 20–25 GB</td><td>放不下</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>而上游各模块的默认基座恰好都在这条线之上或紧贴着它：<code>instruction_tuning</code> 默认 <code>allenai/OLMo-2-0425-1B</code>，<code>policy_gradients</code> 与 <code>distillation</code> 默认 <code>Qwen/Qwen3-1.7B</code>，<code>reward_models</code> 默认 <code>Qwen/Qwen3-0.6B-Base</code>。这些数字是在作者的 DGX Spark（约 120 GiB 统一内存）上定的，对那台机器完全合理。</p>
+
+<p>更要命的是，<strong>后训练的显存开销远不止「模型权重」这一项</strong>。以全参数 AdamW 微调为例，同时驻留的至少有：权重、梯度（与权重同大小）、AdamW 的一阶与二阶动量（各与权重同大小，且通常是 fp32）、以及激活值。这就是为什么一个 1B 模型「明明只有 2 GB 权重」却要 10 GB 以上——具体的逐项核算见<a href="../appendix-c.html">附录 C</a>。RL 类算法还要再叠一份 rollout 缓存，DPO 类要再叠一个参考模型，自蒸馏要再叠一个教师模型。</p>
+
+<h3>做了哪些替换</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>作业</th><th>上游默认</th><th>本站改成</th><th>其它同步改动</th></tr></thead>
+<tbody>
+<tr>
+<td>HW1 · SFT</td>
+<td><code>allenai/OLMo-2-0425-1B</code></td>
+<td><code>HuggingFaceTB/SmolLM2-360M</code></td>
+<td>序列 2048→1024，batch 4→2，样本数由全量约 9.5K 改为 4000，epoch 3→2，lr 5e-6→2e-5</td>
+</tr>
+<tr>
+<td>HW2 · RM</td>
+<td><code>Qwen/Qwen3-0.6B-Base</code></td>
+<td><code>SmolLM2-135M</code> / <code>SmolLM2-360M</code></td>
+<td>沿用上游的 batch 2、max_length 512</td>
+</tr>
+<tr>
+<td>HW4 · DPO</td>
+<td><code>allenai/OLMo-2-0425-1B-SFT</code></td>
+<td><code>SmolLM2-360M-Instruct</code>（policy 与 reference 同源）</td>
+<td>max_length 512，batch 2 × grad_accum 8，lr 需上调（见 HW4 的实测对照）</td>
+</tr>
+<tr>
+<td>HW3 / HW5 / HW6</td>
+<td><code>Qwen/Qwen3-1.7B</code> 等</td>
+<td colspan="2">尚未确定替代方案，<strong>本次未运行</strong>。需要更小的基座，或等 GPU 空闲</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p>为什么选 SmolLM2 系列而不是继续用 Qwen3-0.6B？三个理由：一是它有<strong>连续的规模档位</strong>（135M / 360M / 1.7B），做「同一份代码，只改模型大小」的对照实验非常方便——HW2 的 135M vs 360M 对照就是靠这个做出来的；二是它的 base 与 Instruct 版本成对提供，SFT 需要从 Instruct 版借 chat template（base 分词器没有），DPO 需要 policy 与 reference 同源，都省事；三是 360M 这个尺寸在 6.9 GiB 里有足够余量开 <code>gradient_checkpointing</code> 和 bf16，不至于每次调参都在 OOM 边缘试探。</p>
+
+<div class="box tip">
+<span class="box-title">缩小模型会改变什么，不会改变什么</span>
+<p><strong>不会改变的</strong>：算法的定性行为。SFT 的 base→assistant 相变、DPO 对学习率的敏感、BT 损失的随机基线 $\ln 2 \approx 0.693$、margin 与准确率脱钩——这些在 360M 上照样看得到，这正是这套作业能成立的前提。</p>
+<p><strong>会改变的</strong>：超参数的最优值（小模型普遍需要更大的学习率，见 HW1 与 HW4）、能力的天花板（0.568 的奖励模型准确率不是算法的问题，是容量的问题）、以及某些需要规模才涌现的现象（HW3 的 <code>spell_backward</code> 若换太小的基座，可能整组 rollout 全错，组相对更新根本没有信号）。<strong>换小模型是为了看清机制，不是为了得到可比的结果。</strong></p>
+</div>
+</section>
+
+<section>
+<h2>5. 每一页长什么样</h2>
+
+<p>六组作业的页面结构一致，按你实际动手的顺序排：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>小节</th><th>内容</th></tr></thead>
+<tbody>
+<tr><td><strong>任务目标</strong></td><td>这组实验要看见什么现象，以及它对应书里哪一节的哪个论断</td></tr>
+<tr><td><strong>配置讲解</strong></td><td>逐项说明相对上游默认改了什么、为什么改。改配置的理由比配置本身重要</td></tr>
+<tr><td><strong>运行命令</strong></td><td>可直接复制的完整命令，含指标落盘的包装器用法</td></tr>
+<tr><td><strong>实测结果</strong></td><td>本机跑出来的表和原始输出。未运行的实验这一节会明确写「未运行」</td></tr>
+<tr><td><strong>教学点</strong></td><td>从这些数字里能读出什么。这是整套作业真正的产出</td></tr>
+<tr><td><strong>自选消融</strong></td><td>一次只改一个变量的建议扫参方向，以及每个方向预期能暴露什么</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>动手之前的三条通用建议</h3>
+
+<ul>
+<li><strong>先跑最小的那个命令。</strong>用 <code>--max_samples</code> / <code>--samples</code> 或复制一份小 YAML，先确认「学习信号可见」，再开始扫参。在一个根本没跑通的设置上扫超参是最浪费时间的做法。</li>
+<li><strong>一次只改一个变量。</strong>上游的 <em>Good first sweeps</em> 建议就是这么组织的：SFT 固定其它只扫 <code>lr</code>；策略梯度固定其它只动 <code>num_rollouts</code> / <code>temperature</code>；奖励模型先扫 <code>--samples</code> / <code>--lr</code> / <code>--model-id</code>，再考虑动模型结构；拒绝采样必须保持生成与打分设置完全一致，才能和随机对照组比。</li>
+<li><strong>长训练放后台跑，并且盯着它。</strong>前台跑很容易在产出有用指标之前就超时；但放后台之后一定要确认日志或指标文件在动，不要留一个静默的后台任务在那里。</li>
+</ul>
+
+<p>准备好了就从 <a href="hw1-sft/">HW1 · 指令微调</a> 开始。它是唯一一个「跑完你会当场明白自己之前哪里理解错了」的实验——大多数人在跑之前都以为该盯着 loss 看。</p>
+</section>
+
+
+<div class="pager">
+  <a href="../appendix-c.html"><span class="dir">← 上一页</span>附录 C · 实践问题</a>
+  <a class="nxt" href="hw1-sft/"><span class="dir">下一页 →</span>HW1 · 指令微调</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

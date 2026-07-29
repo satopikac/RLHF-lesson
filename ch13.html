@@ -1,0 +1,931 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 13 章 · 工具使用与函数调用 — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; Nathan Lambert</div>
+  <div class="eyebrow">CHAPTER 13</div>
+  <h1>工具使用与函数调用</h1>
+  <p class="subtitle">当模型可以在生成中途停下来、调一个外部系统、把结果读回来再接着写，后训练的每一个环节——数据格式、loss 掩码、奖励设计、RL 的 rollout 循环——都得跟着改。</p>
+  <div class="meta">
+    <span>原章节：13-tools.md</span>
+    <span>对应讲座：无（依据原章节 + 相关论文展开）</span>
+    <span><a href="https://rlhfbook.com/c/13-tools.html">英文原文</a></span>
+  </div>
+</header>
+
+<section>
+<h2>0. 本章导读</h2>
+
+<p>问一个语言模型「今天美国总统是谁？」。它的参数是在某个截止日期之前的语料上训练出来的，这个问题它<strong>原理上答不了</strong>——不是能力不够，是信息不在权重里。但这条信息一次搜索就能拿到。再换一个请求：「把我下载文件夹里所有 arXiv 论文移到 ~/research/，文件名带上论文日期。」这个任务模型连「尝试」都做不到——它没有手。</p>
+
+<p>这两个例子划出了工具的两条价值线：一条是<strong>信息</strong>（权重是静态快照，工具是活的世界），一条是<strong>执行</strong>（生成 token 改变不了磁盘上的文件，调用 <code>mv</code> 可以）。还有隐蔽的第三条：<strong>精度</strong>。让模型背出 π 的前 50 位，它会以某个概率背错，因为自回归采样天然是概率性的；让它写四行 Chudnovsky 算法丢进 Python 解释器，答案要么对要么报错，没有「有点像对的」这种中间态。工具把语言模型从一个概率性的续写器，接到了一堆确定性的系统上。</p>
+
+<p>但工具使用不是免费附赠的能力，它是一项<strong>要被训练出来的技能</strong>。模型得学会：什么时候该停下来调工具而不是硬答；参数怎么填才符合 schema；返回结果——尤其是报错的返回结果——该怎么读进后续推理。这些全都落在后训练里，本书前面讲的每一种方法（SFT、偏好优化、RL）都能用来打磨它。</p>
+
+<p>本章的重心放在<strong>机制</strong>上，而不是「有哪些 agent 框架」。具体讲这几件事：</p>
+
+<ul>
+<li><strong>数据格式与特殊 token</strong>——工具声明放在哪、调用用什么定界符包起来、工具返回的 token 是怎么被「注入」进序列的。</li>
+<li><strong>loss 掩码</strong>——工具输出的 token <strong>绝对不能</strong>算进训练损失，因为那不是模型生成的。这一条同时决定了 SFT 的 label 怎么造、RL 里 log-prob 和 ratio 在哪些位置上算。</li>
+<li><strong>从单轮 RLHF 到多步 agent RL</strong>——第 6 章的设定是「一个 prompt 采一条回复、打一个分」；多步工具使用是「一条轨迹里交替若干次动作与观测，最后才有一个奖励」。这个变化让问题回到了经典 RL 的形状，信用分配随之变难。</li>
+<li><strong>可验证的工具奖励</strong>——代码执行、单元测试、schema 校验，是目前最结实的一批奖励信号，也是 RLVR 从数学题往 agent 场景扩展的主路。</li>
+<li><strong>长 horizon、稀疏奖励、环境不确定性</strong>——多步 agent RL 真正难的地方，以及工程上的应对。</li>
+</ul>
+
+<p>本章在全书中的位置：它是<a href="ch06.html">第 6 章</a>策略梯度那套机器的<strong>应用扩展</strong>，也是它的<strong>压力测试</strong>。第 6 章的 PPO/GRPO 假设一个 prompt 对应一段连续的、全部由策略生成的 completion；工具一进来，这个假设的两个前提（连续、全部由策略生成）都破了。<a href="ch12.html">第 12 章</a>的合成数据是本章训练语料的主要来源——人手写工具轨迹太贵，几乎所有工具语料都是自举或合成的。<a href="ch14.html">第 14 章</a>的过优化则是本章奖励设计的天然续集：可验证奖励更难被 hack，但不是不能被 hack。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<ul>
+<li><strong>三个术语要分清</strong>：tool use（模型发出结构化请求，外部执行，结果回填上下文）是最宽的概念；function calling 是参数必须符合已声明 schema（通常 JSON Schema）的 tool use；code execution 是「工具 = 解释器」的特例。</li>
+<li>工具调用在实现上就是：模型生成到某个<strong>特殊 token</strong> 停住 → orchestrator 解析并执行 → 把结果作为新 token <strong>拼进序列</strong> → 模型接着生成。整个过程是一次「被打断的自回归」。</li>
+<li><strong>工具输出的 token 必须从 loss 中掩掉</strong>。它们不是策略采样出来的，让模型去预测它们等于逼模型学会模拟外部系统——既学不会，又会污染梯度。这一条在 SFT 和 RL 里都成立，且在 RL 里更关键（重要性比值在这些位置上没有定义）。</li>
+<li>多步工具 RL 的形状更接近<strong>经典 RL</strong>：智能体与环境交互一整条轨迹之后才拿到一个奖励 $r_T$，而不是 RLHF 那种「一条样本一个分」。长 horizon + 稀疏奖励 + 环境非确定性，三件事叠在一起。</li>
+<li>训练目标有明确分工：<strong>SFT 打格式与工具选择的地基</strong>（通常够用了）；<strong>偏好优化调「该不该调工具」</strong>；<strong>带环境反馈的 RL 用来提任务成功率</strong>。跳过 SFT 直接 RL 在工具场景下几乎必然浪费算力，因为格式都对不上，rollout 全是无效的。</li>
+<li>评测要多维：工具名与参数的精确匹配、schema 合法性、端到端任务完成率，还有<strong>一致性</strong>——$\tau$-bench 的 pass^k（注意不是 pass@k）衡量的是「$k$ 次都成功」，专门打击那些偶尔灵光一现的 agent。</li>
+</ul>
+</div>
+</section>
+
+<section>
+<h2>1. 三个术语，一条历史线</h2>
+
+<h3>先把词分清楚</h3>
+
+<p>「工具使用」「函数调用」「代码执行」在日常讨论里几乎混用，但它们在实现上是包含关系，分不清会导致设计上的混乱。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>术语</th><th>定义</th><th>关键约束</th><th>典型形态</th></tr></thead>
+<tbody>
+<tr><td><strong>工具使用</strong>（tool use）</td><td>模型输出一个结构化请求（工具名 + 参数）；orchestrator 执行；结果追加进上下文；模型继续生成</td><td>无强制格式，只要能解析</td><td>浏览器、检索、shell、任意 API</td></tr>
+<tr><td><strong>函数调用</strong>（function calling）</td><td>参数必须符合一组已声明函数的 schema（通常 JSON Schema）的工具使用</td><td>可解析 + 可校验，参数类型固定</td><td>OpenAI <code>tools</code> / Anthropic <code>tool_use</code> / Gemini function declarations</td></tr>
+<tr><td><strong>代码执行</strong>（code execution）</td><td>工具 = 代码解释器（多为 Python）；结果作为工具输出返回</td><td>参数是一整段代码，schema 退化为「一个字符串」</td><td>Python sandbox、bash、SQL</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>为什么这个区分重要？因为它决定了<strong>错误在哪一层被捕获</strong>。函数调用可以在解码阶段就用约束解码把非法 JSON 挡掉（见第 7 节），错误率能压到接近零；而代码执行的「参数」是任意程序，语法合法不代表语义合法，只能靠<strong>运行</strong>来判定对错——这恰恰又让它成了最好的奖励信号来源（第 5 节）。中间地带是自由形式的工具使用：好解析但难校验，最容易在生产环境里出幺蛾子。</p>
+
+<h3>π 的 50 位：概率性 vs 确定性</h3>
+
+<p>原书给了一个很干净的例子。让模型直接背 π 的前 50 位，它在做的是从一个分布里逐 token 采样；哪怕每个 token 正确率 99.5%，50 位连对的概率也只有 $0.995^{50}\approx 0.78$。而如果它生成的是这样一段：</p>
+
+<pre><code>&lt;code&gt;
+from decimal import Decimal, getcontext
+getcontext().prec = 60
+
+def compute_pi():
+    # Chudnovsky 算法
+    C = 426880 * Decimal(10005).sqrt()
+    K, M, X, L, S = 0, 1, 1, 13591409, Decimal(13591409)
+    for i in range(1, 100):
+        M = M * (K**3 - 16*K) // ((i)**3)
+        K += 12
+        L += 545140134
+        X *= -262537412640768000
+        S += Decimal(M * L) / X
+    return C / S
+
+print(str(compute_pi())[:52])
+&lt;/code&gt;
+
+&lt;output&gt;
+3.14159265358979323846264338327950288419716939937510
+&lt;/output&gt;
+</code></pre>
+
+<p>那 50 位数字<strong>一个 token 都不是模型采样出来的</strong>，是解释器算出来再塞进序列的。模型只需要把「算法结构」这件它擅长的事做对，把「精确算术」这件它不擅长的事外包出去。这就是工具的本质分工：<strong>把不确定性收窄到模型真正有优势的那一段</strong>。</p>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+可以把工具调用看成给自回归解码<strong>插了一段外部记忆写入</strong>。普通解码里，位置 $t$ 的 token 由 $\pi_\theta(\cdot\mid x_{&lt;t})$ 采样；工具输出的那一段 token 则是由环境写入的，其「分布」是一个 delta 分布（给定同样的调用，返回值确定或近似确定）。这个视角一旦建立，后面所有的掩码规则、ratio 计算规则、信用分配规则都能自己推出来：<strong>凡是不由 $\pi_\theta$ 产生的 token，就不该出现在任何以 $\pi_\theta$ 为主体的目标函数里。</strong>
+</div>
+
+<h3>不是新想法：从 NPI 到 MCP</h3>
+
+<p>「让神经网络调用外部程序」这个想法远早于 ChatGPT 时代。2015 年的<a href="https://arxiv.org/abs/1511.06279">神经程序解释器（Neural Programmer-Interpreters, NPI）</a>就是「一个能表示并执行程序的递归、可组合神经网络」，那时候连 Transformer 都还没有。语言模型流行起来之后，各个子领域各自在做「把外部能力接进来」这件事：要拿权重之外的信息，就上<a href="https://arxiv.org/abs/2005.11401">检索增强生成（Retrieval-Augmented Generation, RAG）</a>或者<a href="https://arxiv.org/abs/2112.09332">浏览器（WebGPT）</a>；要拿精确计算，就上<a href="https://arxiv.org/abs/2211.10435">程序辅助语言模型（PAL）</a>或者<a href="https://arxiv.org/abs/2205.12255">工具增强语言模型（TALM）</a>。</p>
+
+<p>随着底层语言建模能力的暴涨，这些能力开始收敛成一种通用技能。<a href="https://arxiv.org/abs/2302.04761">Toolformer</a> 让模型学会用「一个计算器、一个问答系统、两个不同的搜索引擎、一个翻译系统和一个日历」——注意这个列表的规模：<strong>五六个工具</strong>。它的做法是自监督式的自标注：在语料里随机插入候选 API 调用，执行后看这次调用是否降低了后续 token 的困惑度，留下有帮助的那些，再拿这批数据做 SFT。这个「用下游收益筛工具调用」的思路，是后来所有工具数据合成的祖宗。</p>
+
+<p>紧接着 <a href="https://arxiv.org/abs/2305.15334">Gorilla</a> 把规模拉到了 <strong>1645 个 API</strong>（来自 PyTorch Hub、TensorFlow Hub v2 和 Hugging Face），它的评测集 APIBench 后来长成了广为使用的 Berkeley Function Calling Leaderboard（BFCL）。<a href="https://arxiv.org/abs/2307.16789">ToolLLM / ToolBench</a> 又把这个数字推到 <strong>16000+ 个真实世界 API</strong>。从 5 个到 1645 个再到 16000 个，这条曲线说明的问题是：工具使用从「针对特定工具专门训练」变成了「面向<strong>任意</strong>新工具的泛化能力」——模型必须能读懂一份从没见过的 schema 然后正确调用它。这也正是开源模型的硬约束：<strong>用户会挂上你训练时根本不存在的工具</strong>。</p>
+
+<p>再往后，<a href="https://modelcontextprotocol.io/">模型上下文协议（Model Context Protocol, MCP）</a>作为连接模型与外部数据源的通用格式出现（第 7 节详述）。今天工具模型已经渗进了几乎所有实际产品：Office / Workspace 里的生产力 copilot、<a href="https://arxiv.org/abs/2304.05376">化学（ChemCrow）</a>与医学领域的科研 agent、<a href="https://arxiv.org/abs/2401.07339">代码 agent</a>（Claude Code、Cursor 之类）、数据库集成，以及各种自动化工作流。</p>
+
+<h3>怎么评：四个维度加一个「稳定性」</h3>
+
+<p>工具模型的评测比单轮对话复杂，至少要分开看四件事：<strong>工具名是否选对</strong>（exact match）、<strong>参数是否正确</strong>（exact match 或语义等价）、<strong>schema 是否合法</strong>（能不能被解析器接受）、<strong>端到端任务是否完成</strong>（在模拟环境里跑到底）。前三个是「格式健康度」，第四个才是产品真正在意的。</p>
+
+<p>但还有第五个维度，也是最容易被论文表格掩盖的：<strong>可靠性</strong>。<a href="https://arxiv.org/abs/2406.12045">$\tau$-bench</a> 为此引入了 pass^k 指标——注意它<strong>不是</strong> pass@k。两者的差别值得停一下：</p>
+
+$$
+\mathrm{pass@}k = \E_{\text{task}}\Big[\,\mathbb{1}\big[\exists\, i\le k:\ \text{成功}_i\big]\Big],
+\qquad
+\mathrm{pass}^{k} = \E_{\text{task}}\Big[\,\mathbb{1}\big[\forall\, i\le k:\ \text{成功}_i\big]\Big]
+$$
+
+<p>pass@$k$ 是「$k$ 次里至少中一次」，随 $k$ 单调<strong>上升</strong>，衡量的是「潜力」，适合评推理模型的搜索能力；pass^$k$ 是「$k$ 次全中」，随 $k$ 单调<strong>下降</strong>，衡量的是「敢不敢上线」。对一个要替用户改数据库、发邮件、退款的 agent 来说，80% 成功率 + 20% 灾难性失败远不如 70% 成功率 + 30% 优雅放弃。这个指标上的分歧，正是「benchmark 分数漂亮」和「产品能用」之间那道鸿沟的量化形式。</p>
+</section>
+
+<section>
+<h2>2. 工具调用在生成流里长什么样</h2>
+
+<h3>训练样本 = 普通对话 + 一份工具清单</h3>
+
+<p>函数调用的训练数据，和第 4 章讲的普通 SFT 数据几乎一样，只多一件东西：<strong>一个告诉模型「你现在有哪些工具」的 system prompt</strong>。工具以 JSON schema 的形式列出：</p>
+
+<pre><code>&lt;system&gt;
+You are a function-calling AI model. You are provided with function
+signatures within &lt;functions&gt;&lt;/functions&gt; XML tags. You may call one or
+more functions to assist with the user query. Don't make assumptions
+about what values to plug into functions.
+&lt;/system&gt;
+
+&lt;functions&gt;
+[
+  {
+    "name": "search_movies",
+    "description": "Search for movies by title and return matching results with IDs.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "query": {"type": "string", "description": "The search string for the movie title."}
+      },
+      "required": ["query"]
+    }
+  },
+  {
+    "name": "get_showtimes",
+    "description": "Get movie showtimes for a given location and date.",
+    "parameters": {
+      "type": "object",
+      "properties": {
+        "movie_id": {"type": "string", "description": "The unique identifier for the movie."},
+        "zip_code": {"type": "string", "description": "ZIP code for theater location."},
+        "date":     {"type": "string", "description": "Date for showtimes in YYYY-MM-DD format."}
+      },
+      "required": ["movie_id", "zip_code"]
+    }
+  }
+]
+&lt;/functions&gt;
+
+&lt;user&gt;
+...
+&lt;/user&gt;
+</code></pre>
+
+<p>模型接下来要生成的是 <code>search_movies("Star Wars")</code> 这样一串 token，通常被一对特殊定界符包起来；然后<strong>插进序列的下一批 token 是工具的返回值</strong>，也被另一对定界符包起来。</p>
+
+<p>这里有几处值得注意的设计细节，原文一笔带过但实践中全是坑：</p>
+
+<ul>
+<li><strong>schema 出现在 system 消息里，意味着它是「上下文」而不是「配置」</strong>。模型每次推理都要重新读一遍这份工具清单。当用户挂上 30 个 MCP server、每个 server 十几个工具时，光工具声明就能吃掉几千甚至上万 token——这是当下 agent 产品最真实的成本项之一。</li>
+<li><strong><code>required</code> 字段是模型行为的杠杆</strong>。上面 <code>get_showtimes</code> 有三个参数但只有两个必填，模型必须学会「<code>date</code> 用户没说就别瞎编」。原文那句 system prompt 里的 "Don't make assumptions about what values to plug into functions" 就是在压这个行为——参数幻觉是函数调用里最常见的错误类型，比选错工具还常见。</li>
+<li><strong>多工具并发</strong>。一次生成里模型可以吐出多个工具调用（比如同时查 <code>type='beta'</code> 和 <code>type='game'</code> 的活动）。训练数据得包含这种样本，否则模型会退化成严格串行，白白多花几轮延迟。</li>
+</ul>
+
+<h3>代码执行：写在 think 里的工具调用</h3>
+
+<p>推理模型出现后，代码执行有了一个特别的位置：<strong>它可以发生在思考 token 内部</strong>。也就是说模型在 <code>&lt;think&gt;</code> 段里一边推理一边跑代码，验证完了才在 <code>&lt;answer&gt;</code> 里给结论。</p>
+
+<pre><code>&lt;|user|&gt;
+What is the 50th Fibonacci number? (Use the standard F_0=0, F_1=1 indexing.)&lt;/s&gt;
+&lt;|assistant|&gt;
+&lt;think&gt;
+Okay, I will compute the 50th Fibonacci number with a simple loop, then return the result.
+
+&lt;code&gt;
+def fib(n):
+    a, b = 0, 1
+    for _ in range(n):
+        a, b = b, a + b
+    return a
+
+fib(50)
+&lt;/code&gt;
+
+&lt;output&gt;
+12586269025
+&lt;/output&gt;
+&lt;/think&gt;
+&lt;answer&gt;
+The 50th Fibonacci number is 12 586 269 025.
+&lt;/answer&gt;
+</code></pre>
+
+<p>这个结构比它看上去更重要。传统的思维链（Chain-of-Thought, CoT）里，模型的每一步「验算」其实还是在猜；有了 <code>&lt;output&gt;</code>，思维链里第一次出现了<strong>模型自己也无法伪造的事实</strong>。它把「self-consistency」从「多采几条投票」升级成了「让外部系统当裁判」。工业界把这类做法叫工具集成推理（Tool-Integrated Reasoning, TIR），<a href="https://arxiv.org/abs/2309.17452">ToRA</a> 是较早的系统性工作，后来的前沿推理模型（比如 o3 一系）把它做成了默认能力。</p>
+
+<h3>orchestration 循环：一切的骨架</h3>
+
+<p>把上面两种形态抽象掉，剩下的东西简单到令人失望——工具使用在系统层面就是一个 while 循环：</p>
+
+<pre><code>messages = [...]
+while True:
+    response = model(messages, tools=tools)
+    if not response.tool_calls:
+        return response.text
+
+    for call in response.tool_calls:
+        result = execute_tool(call.name, call.args)
+        messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+</code></pre>
+
+<p>三件事值得从这十行里读出来：</p>
+
+<ol>
+<li><strong>循环的终止条件由模型决定</strong>——它不再发工具调用，循环就结束。所以「什么时候停」是一个被训练出来的行为，不是一个被代码控制的行为。训练不好就会出现两种病：早停（该查不查，硬编一个答案）和不停（反复调同一个工具，直到撞上步数上限）。</li>
+<li><strong><code>tool_call_id</code> 的存在说明调用和结果是配对的</strong>，并发调用时更是必须。数据格式里丢掉这个 id，多工具并发的样本就没法正确重建。</li>
+<li><strong>这个循环在训练时也要跑</strong>。RL 采 rollout 的时候，推理引擎不能一口气生成到 EOS，必须在遇到工具调用 token 时中断、去执行、再把结果拼回 KV cache 继续。第 6 章里那个「一次前向采一整条 completion」的心智模型在这里彻底不成立了，这直接决定了 RL 基础设施的复杂度（第 6 节）。</li>
+</ol>
+
+<figure>
+<img src="images/tool_use_generation.png" alt="工具调用与模型生成交织的示意图">
+<figcaption>一次带工具的生成在 token 序列上长什么样：模型自回归地生成，直到吐出一个工具调用（橙色）；外部系统执行该调用，把返回结果（紫色）注入序列；模型接着往下生成。一次生成里可以发出多个工具调用。<strong>训练时，橙色的调用 token 通常算 loss（那是要学的行为），紫色的输出 token 一律掩掉</strong>——这张图里颜色的分界，就是下一节 loss mask 的分界。</figcaption>
+</figure>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+不同厂商对「工具调用 token 本身算不算 loss」的处理并不一致，但对「工具<strong>输出</strong>不算 loss」这一点是共识。原文的图注写的是「tool call and output tokens are typically masked from the loss」——这里的 call 指的是某些实现中由 orchestrator 重新序列化（canonicalize）后写回上下文的那份调用文本。<strong>模型自己生成的那份调用必须算 loss，否则它永远学不会发起调用</strong>；而如果框架把模型输出的调用重新格式化过（比如把 Python 风格改写成规范 JSON），那份被改写的文本就不是模型采样的结果，也该掩掉。判断标准只有一条：<strong>这段 token 是不是 $\pi_\theta$ 采出来的。</strong>
+</div>
+
+<p>最后一句原文的话值得记住：训练工具使用，本质上是<strong>让模型在这种不同寻常的 token 流里行为可预测</strong>——知道何时发起调用、参数怎么格式化、结果怎么揉进后续回答。而开源模型面临一个闭源模型不必面对的额外要求：<strong>它必须能配合用户随手接上来的各种现成工具</strong>，而不只是训练时见过的那几个。</p>
+</section>
+
+<section>
+<h2>3. 掩码：哪些 token 该算 loss</h2>
+
+<p>这是整章最需要动手写对的一节。工具训练的所有实现细节里，掩码是<strong>唯一一个搞错了会静默地毁掉训练</strong>的：不会报错，loss 曲线还挺好看，模型就是学不会。</p>
+
+<h3>为什么工具输出必须掩掉</h3>
+
+<p>先把 SFT 的目标写清楚。一条工具轨迹是一个 token 序列 $y = (y_1,\dots,y_T)$，其中每个位置带一个来源标记：$s_t \in \{\texttt{prompt},\ \texttt{model},\ \texttt{tool}\}$。标准 SFT 损失是</p>
+
+$$
+\mathcal{L}(\theta) = -\sum_{t=1}^{T} m_t \,\log \pi_\theta\!\left(y_t \mid y_{&lt;t}\right),
+\qquad
+m_t = \mathbb{1}\!\left[s_t = \texttt{model}\right]
+$$
+
+<p>$m_t$ 就是 loss mask，形状 <code>[batch, seq_len]</code>，和 label 一一对应。第 4 章里 $m_t$ 只区分 prompt 和 completion；工具场景多了第三类 <code>tool</code>，它必须和 prompt 一样被置 0。理由有三层，从浅到深：</p>
+
+<ol>
+<li><strong>它不是模型的行为</strong>。工具返回值由外部系统产生，模型对它没有任何控制权。让模型去最小化 $-\log\pi_\theta(\text{工具输出})$，等于要求模型学会预测天气 API 会返回多少度、搜索引擎会返回哪几条结果。这个任务在信息论上就不可能完成。</li>
+<li><strong>不可能完成的任务会污染梯度</strong>。因为学不会，这部分 loss 会长期维持在很高的值，而它的梯度会持续推动模型往「记住训练集里那些具体返回值」的方向走。结果是模型开始<strong>幻觉工具输出</strong>——不调工具就直接编一个看起来很像 API 返回的 JSON 出来。这是工具模型最典型的失败模式之一，几乎总能追溯到掩码写错。</li>
+<li><strong>它会扭曲 token 预算</strong>。搜索类工具一次能返回几千 token，比模型自己生成的部分长一个数量级。不掩掉的话，整个 batch 的 loss 会被工具输出主导，模型真正要学的那点行为（何时调用、参数怎么填）在梯度里的权重被稀释到可以忽略。</li>
+</ol>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+「工具输出也是上下文的一部分，模型总得理解它吧？」——理解和预测是两回事。工具输出<strong>仍然在 attention 的可见范围内</strong>（它就在序列里，后面的 token 能看到它），模型完全可以学会「读」它；被掐掉的只是「预测它」这个训练信号。掩码作用在 <strong>label 上，不是 input 上</strong>。实现上就是把这些位置的 label 设成 <code>-100</code>（PyTorch <code>CrossEntropyLoss</code> 的 <code>ignore_index</code>），input_ids 一个都不动。
+</div>
+
+<h3>把掩码造出来：最小实现</h3>
+
+<p>多轮工具轨迹的掩码构造比普通多轮对话麻烦，因为一个 assistant 「轮次」内部会被工具调用切成好几段。原文提到的做法是：<strong>保持 messages 列表的整体结构不变，但把模型的轮次按每次工具调用切成子段</strong>。下面是一个可读的最小实现，用增量渲染 chat template 的方式定位每一段的 token 边界：</p>
+
+<pre><code>IGNORE = -100
+
+def build_tool_trajectory_labels(tokenizer, messages):
+    """
+    messages: [{"role": "system"|"user"|"assistant"|"tool", "content": ...}, ...]
+    返回 input_ids 和 labels，只有 assistant 生成的 token 参与 loss。
+
+    做法：逐条消息增量渲染 chat template，用「渲染 i+1 条」和
+    「渲染 i 条」的长度差，定位第 i 条消息占据的 token 区间。
+    这比自己拼特殊 token 可靠，因为模板里的空格/换行细节由 tokenizer 负责。
+    """
+    input_ids, labels = [], []
+    prev_len = 0
+    for i in range(len(messages)):
+        rendered = tokenizer.apply_chat_template(
+            messages[: i + 1],
+            tokenize=True,
+            add_generation_prompt=False,
+        )
+        seg = rendered[prev_len:]          # 第 i 条消息新增的 token
+        prev_len = len(rendered)
+
+        input_ids.extend(seg)
+        if messages[i]["role"] == "assistant":
+            labels.extend(seg)             # 模型生成的：算 loss
+        else:
+            labels.extend([IGNORE] * len(seg))   # system/user/tool：掩掉
+    return input_ids, labels
+</code></pre>
+
+<p>几个实践要点：</p>
+
+<ul>
+<li><strong>role 为 <code>tool</code> 的消息整段掩掉</strong>，包括包裹它的特殊 token。有人会想「定界符 <code>&lt;tool_result&gt;</code> 是格式的一部分，是不是该算 loss？」——不该。这个定界符是 orchestrator 插入的，模型永远不需要生成它。模型需要生成的是<strong>结束调用</strong>的那个 token（告诉系统「我说完了，该你执行了」），那个属于 assistant 段。</li>
+<li><strong>assistant 段里包含工具调用文本时要算 loss</strong>。这是模型的核心技能，掩掉就白训了。</li>
+<li><strong>增量渲染有个陷阱</strong>：某些 chat template 不是严格前缀可加的（比如把工具声明放在最后一条 user 消息前，或者会在末尾追加 generation prompt）。上线前务必写个断言，检查 <code>apply_chat_template(messages[:i+1])</code> 是不是 <code>apply_chat_template(messages[:i+2])</code> 的前缀，不是就说明模板不能这么切，得改用基于定界符的正则定位。</li>
+</ul>
+
+<h3>RL 里的掩码：更严重的问题</h3>
+
+<p>在 SFT 里掩码错了是「学歪」，在 RL 里掩码错了是「数学上无定义」。回忆第 6 章的策略梯度目标，重要性比值</p>
+
+$$
+\rho_t(\theta) = \frac{\pi_\theta(y_t\mid y_{&lt;t})}{\pi_{\theta_{\text{old}}}(y_t\mid y_{&lt;t})}
+$$
+
+<p>的推导前提是 $y_t \sim \pi_{\theta_{\text{old}}}(\cdot\mid y_{&lt;t})$。对工具输出的 token，这个前提直接不成立——它们由环境产生，$\pi_{\theta_{\text{old}}}$ 给它们的概率是多少完全无关。如果你不掩掉，会发生什么？</p>
+
+<p>模型会通过「让工具返回的 token 变得更可能」来赚优势。假设某条轨迹拿到了正奖励，未掩码的更新会把梯度也加到工具输出那几千个 token 上，等于在训练模型<strong>背诵这次工具返回的内容</strong>。几百步之后，模型学会的是「先幻觉出一段像模像样的搜索结果，然后基于幻觉作答」——因为在训练分布里，那些 token 出现在高奖励轨迹里。这是 agent RL 里被反复报告的「工具输出泄漏」现象，<a href="https://arxiv.org/abs/2503.09516">Search-R1</a> 一类的检索式 RL 工作专门强调了对检索结果做 token 级掩码。</p>
+
+<p>所以带工具的 PPO / GRPO 目标要写成掩码版：</p>
+
+$$
+J(\theta) = \E_{\tau\sim\pi_{\theta_{\text{old}}}}\left[\frac{1}{\sum_t m_t}\sum_{t=1}^{T} m_t \cdot \min\Big(\rho_t(\theta)\hat{A}_t,\ \mathrm{clip}(\rho_t(\theta), 1-\epsilon, 1+\epsilon)\hat{A}_t\Big)\right]
+$$
+
+<p>注意归一化分母是 $\sum_t m_t$（模型 token 数）而不是 $T$（总长度）。这一处很容易写错：如果用总长度归一化，那么<strong>调用了更多工具的轨迹会被系统性地降权</strong>——它的分母被工具输出撑大了，同样的优势被摊薄。结果是策略学会少调工具，恰好和你的训练意图相反。KL 惩罚项同理，只在 $m_t=1$ 的位置上累加。</p>
+
+<div class="box math">
+<span class="box-title">推导</span>
+为什么掩码后梯度仍然无偏？把轨迹的生成概率分解：
+
+$$
+p(\tau) = \prod_{t: s_t=\texttt{model}} \pi_\theta(y_t\mid y_{&lt;t}) \cdot \prod_{t: s_t=\texttt{tool}} P_{\text{env}}(y_t \mid y_{&lt;t})
+$$
+
+环境项 $P_{\text{env}}$ 不含 $\theta$，所以
+
+$$
+\nabla_\theta \log p(\tau) = \sum_{t: s_t=\texttt{model}} \nabla_\theta \log \pi_\theta(y_t\mid y_{&lt;t}) = \sum_t m_t \nabla_\theta \log \pi_\theta(y_t\mid y_{&lt;t})
+$$
+
+掩码不是一个近似或者工程 hack，它就是 <strong>score function 的精确形式</strong>。这个分解同时说明了另一件事：工具的存在让轨迹分布带上了一个模型无法控制的随机源，这是第 6 节要讲的方差问题的根源。
+</div>
+</section>
+
+<section>
+<h2>4. 从单轮 RLHF 到多步 agent RL</h2>
+
+<h3>ReAct：把推理和行动缝在一起</h3>
+
+<p>OpenAI 的 o3 让「多步工具使用」这件事在产品层面成为常识，但它的思想源头要早得多。<a href="https://arxiv.org/abs/2210.03629">ReAct</a> 提出的做法是让模型在<strong>同一段生成里交替产出推理轨迹和动作</strong>：</p>
+
+<blockquote>
+我们探索用大语言模型以交织的方式同时生成推理轨迹与任务相关的动作，让两者产生更强的协同：推理轨迹帮助模型归纳、追踪、更新行动计划并处理异常，而动作让它得以与外部信息源（知识库或环境）交互并从中获取额外信息。
+</blockquote>
+
+<p>这句话里「处理异常」（handle exceptions）四个字最值钱。纯动作序列的 agent 遇到工具报错就卡死了；有了显式的推理段，模型可以写「这个 API 返回了 404，可能是我把 movie_id 当成了 title，我改用 search 先拿 id」——<strong>推理段是错误恢复的载体</strong>。这也解释了为什么工具能力和推理能力的提升是耦合的：随着推理模型起飞，多轮工具使用长成了一个独立的研究方向。</p>
+
+<h3>设定变了：轨迹级 MDP</h3>
+
+<p>用 RL 训这种多步行为，形状上更像<strong>经典 RL</strong>，而不像第 6 章那个「一条样本一个分」的 RLHF 循环。差别在哪，值得把两个设定并排写出来。</p>
+
+<p>第 6 章的单轮设定：从数据集采一个 prompt $x$，策略生成一整段 completion $y\sim\pi_\theta(\cdot\mid x)$，奖励模型或验证器给一个标量 $r(x,y)$，然后</p>
+
+$$
+J(\theta) = \E_{x\sim\mathcal{D},\ y\sim\pi_\theta(\cdot\mid x)}\big[r(x,y)\big]
+$$
+
+<p>「环境」在这里是退化的：它不返回任何东西，只在最后给一个分。整个 completion 是一段连续的、完全由策略产生的 token 流。</p>
+
+<p>多步工具设定：从数据集采一个任务 $x$，然后是一条轨迹</p>
+
+$$
+\tau = (x,\ a_1,\ o_1,\ a_2,\ o_2,\ \dots,\ a_H,\ o_H,\ a_{\text{final}})
+$$
+
+<p>其中 $a_t$ 是模型这一步生成的动作段（可能包含思考 token + 一次或多次工具调用），$o_t \sim P_{\text{env}}(\cdot\mid a_t, \text{state})$ 是环境返回的观测，$H$ 是这条轨迹实际用掉的步数（不固定！）。目标变成</p>
+
+$$
+J(\theta) = \E_{x\sim\mathcal{D},\ \tau\sim(\pi_\theta,\, P_{\text{env}})}\big[r_T(\tau)\big]
+$$
+
+<p>期望现在<strong>对策略和环境两个随机源</strong>取，奖励 $r_T$ 只在轨迹终止时出现一次。</p>
+
+<figure>
+<img src="images/tool_use_rl_loop.png" alt="多步工具使用的强化学习循环示意图">
+<figcaption>多步工具使用的 RL 循环。从训练数据采一个 prompt，智能体（策略 $\pi_\theta$）与环境及其工具交互一整条轨迹，交替产生动作 $a_t$ 和观测 $o_t$；轨迹结束后由评分或验证产生<strong>单个</strong>奖励 $r_T$，用它驱动策略更新。和 RLHF 那种逐样本的循环相比，这里奖励是在一次多步 rollout 之后才到达的——形状回到了经典 RL。</figcaption>
+</figure>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>维度</th><th>第 6 章：单轮 RLHF</th><th>本章：多步工具 RL</th></tr></thead>
+<tbody>
+<tr><td>一次 rollout</td><td>一次连续生成到 EOS</td><td>生成–执行–生成 交替 $H$ 次</td></tr>
+<tr><td>token 来源</td><td>全部来自 $\pi_\theta$</td><td>策略 token 与环境 token 交织，需掩码</td></tr>
+<tr><td>随机源</td><td>只有策略采样</td><td>策略采样 <strong>+ 环境</strong>（网络、时间、并发、外部状态）</td></tr>
+<tr><td>序列长度</td><td>数百到数千 token，方差可控</td><td>数千到数十万 token，方差极大</td></tr>
+<tr><td>奖励密度</td><td>每条样本一个（相对稠密）</td><td>每条<strong>轨迹</strong>一个（极稀疏）</td></tr>
+<tr><td>可复现性</td><td>固定 seed 基本可复现</td><td>环境状态可能被上一次 rollout 改掉，难复现</td></tr>
+<tr><td>rollout 耗时</td><td>受 GPU 解码速度限制</td><td>常被<strong>工具 I/O 延迟</strong>主导，GPU 大量空转</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>信用分配：奖励一个，token 几万个</h3>
+
+<p>这是多步 agent RL 的核心难题。一条轨迹可能包含 20 次工具调用、5 万个 token，最后拿到 $r_T = 1$（成功）。这 1 分该怎么分给这 5 万个 token？</p>
+
+<p>目前主流做法基本是三档，从简单到复杂：</p>
+
+<p><strong>（1）轨迹级均摊 —— GRPO 风格。</strong> 最简单也是当前最常用的：整条轨迹里所有模型 token 共享同一个优势值。用组内归一化算优势（第 6 章的 GRPO）：</p>
+
+$$
+\hat{A}_t = \frac{r_T(\tau^{(i)}) - \mathrm{mean}\big(\{r_T(\tau^{(j)})\}_{j=1}^{G}\big)}{\mathrm{std}\big(\{r_T(\tau^{(j)})\}_{j=1}^{G}\big)}\quad \text{对所有 } t \text{ 使得 } m_t=1
+$$
+
+<p>这里 $G$ 是同一个任务 $x$ 下采的轨迹数（组大小，实践中常取 8–16）。它的好处是不需要价值函数——而在工具场景下训价值函数格外困难（状态里混着大段环境 token，价值估计的方差本来就大）。它的代价是<strong>信用分配完全交给了统计</strong>：好轨迹里的坏动作也被奖励，只能靠采样次数把噪声平掉。</p>
+
+<p><strong>（2）步级/轮次级信用。</strong> 给每一步单独打分或塑形，比如「这一步的工具调用 schema 是否合法」「这一步是否推进了任务状态」。<a href="https://arxiv.org/abs/2504.20073">RAGEN</a> 一类的多轮 agent RL 工作正是在研究这类结构化的信用分配（以及它带来的自演化不稳定性）。好处是信号密集，收敛快；风险是<strong>塑形奖励几乎必然被 hack</strong>——给「schema 合法」加分，模型就学会疯狂发合法但无用的调用（这是第 14 章的主题）。</p>
+
+<p><strong>（3）学一个价值函数或过程奖励模型。</strong> 理论上最优，工程上最难。第 7 章讲的过程奖励模型（Process Reward Model, PRM）思路可以搬过来，把「步」定义为一次工具调用，但需要步级标注，而 agent 轨迹的步级标注比数学题的步级标注贵得多——你得判断「第 7 次调用是不是必要的」，人类标注员经常自己也说不清。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 视角下的取舍</span>
+本书反复出现的一条判断在这里同样适用：<strong>先把最笨的方法做扎实</strong>。工具场景下，绝大多数收益来自「SFT 把格式和工具选择训对」+「轨迹级二元奖励的 RL」，而不是精巧的信用分配方案。原文在最后一节把话说得很直白：SFT 「往往足以为这项技能打好基础」（often enough for establishing the foundation of the skill）。跳过 SFT 直接上多步 RL，你会发现 rollout 里 90% 的轨迹在第一次工具调用就因为格式错误而终止——采样算力全烧在了无效样本上。
+</div>
+
+<h3>一个容易被忽略的结构性事实</h3>
+
+<p>多步设定还带来一个第 6 章没有的自由度：<strong>轨迹长度本身是策略的一个输出</strong>。模型可以选择调 2 次工具就答，也可以调 20 次。这意味着策略优化会自动去优化「调用次数」这个变量，而它的方向取决于你的奖励和归一化方式：</p>
+
+<ul>
+<li>如果奖励只看成功与否，且按模型 token 数归一化，策略倾向于<strong>多调</strong>——反正多试几次成功率高，边际成本被归一化摊掉了。这在生产上是灾难（延迟和 API 账单）。</li>
+<li>如果加了步数惩罚，策略倾向于<strong>少调</strong>，甚至在信息不足时硬猜。</li>
+</ul>
+
+<p>实践中常见的折中是<strong>硬上限 + 软惩罚</strong>：设一个最大步数 $H_{\max}$（触到就判失败，给 0 分），再在成功奖励里减去一个很小的步数项，比如 $r = \mathbb{1}[\text{成功}] - \lambda \cdot H/H_{\max}$，$\lambda$ 取 0.05–0.2 这种量级——小到不会盖过成功信号，大到足以在两条都成功的轨迹之间区分优劣。这个 $\lambda$ 的调法和第 6 章 KL 系数的调法是同一种思路：<strong>它是一个约束，不是一个目标</strong>。</p>
+</section>
+
+<section>
+<h2>5. 可验证的工具奖励：代码执行作为信号</h2>
+
+<p>原文最后一节把训练目标的分工点明了：对多步工具任务，「带环境反馈（任务成功、约束满足）的 RL 成为自然的目标——模型从<strong>它的工具增强动作是否真的解决了问题</strong>中学习」。这一节把这句话展开成可以落地的奖励设计。</p>
+
+<h3>为什么工具场景特别适合 RLVR</h3>
+
+<p>第 7 章讲的可验证奖励强化学习（Reinforcement Learning with Verifiable Rewards, RLVR）在数学和代码上跑得好，是因为那两个域天然带验证器：答案能对标准答案，程序能跑单元测试。工具场景把这个性质扩大了一圈——<strong>工具本身往往就是验证器</strong>：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>奖励信号</th><th>来源</th><th>可靠性</th><th>可被 hack 的方式</th></tr></thead>
+<tbody>
+<tr><td>单元测试通过</td><td>代码解释器执行测试套件</td><td>很高</td><td>读/改测试文件、写死特判、捕获异常后返回期望值</td></tr>
+<tr><td>程序执行结果匹配</td><td>解释器返回值 vs 参考答案</td><td>很高</td><td>直接 <code>print</code> 出答案而不做计算（若参考答案在上下文里）</td></tr>
+<tr><td>SQL 查询结果一致</td><td>数据库执行后比对结果集</td><td>高</td><td>返回超集 / 利用数据分布的巧合</td></tr>
+<tr><td>schema 合法性</td><td>JSON Schema 校验器</td><td>高（但只覆盖格式）</td><td>发大量合法但无意义的调用</td></tr>
+<tr><td>工具名 + 参数精确匹配</td><td>与标注轨迹逐字段比对</td><td>中（过于严格）</td><td>过拟合到标注习惯，泛化差</td></tr>
+<tr><td>环境状态达成</td><td>模拟环境检查终态（文件存在、订单已退款）</td><td>高</td><td>绕过流程直接改状态</td></tr>
+<tr><td>LLM-as-a-judge 评轨迹</td><td>另一个模型读完整轨迹打分</td><td>低到中</td><td>冗长、自信、格式讨好（第 12、14 章）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>这张表的实用价值在于：<strong>你的奖励应该尽量往上面几行靠</strong>。越接近「外部系统的确定性判定」，被过优化的风险越低。代码执行之所以是这一行的代表，是因为它的判定完全不依赖模型或标注者的主观——程序要么跑通要么报错。</p>
+
+<h3>代码执行奖励的最小骨架</h3>
+
+<p>下面是一个把代码执行接进 RL 的最小可读版本。它做的事情：从轨迹里抽出模型写的代码、在沙箱里执行、按测试通过率给奖励，同时对格式违规做惩罚。</p>
+
+<pre><code>import re
+
+CODE_RE = re.compile(r"&lt;code&gt;(.*?)&lt;/code&gt;", re.S)
+
+def code_execution_reward(trajectory_text, tests, sandbox, max_steps=8):
+    """
+    trajectory_text: 一条完整 rollout 的文本（含 &lt;code&gt;/&lt;output&gt; 段）
+    tests:  该任务的单元测试列表
+    sandbox: 隔离执行器，需带超时与资源限制
+    """
+    blocks = CODE_RE.findall(trajectory_text)
+
+    # 1) 格式门槛：没有可执行代码块，或调用次数超限，直接判 0
+    if not blocks or len(blocks) &gt; max_steps:
+        return 0.0
+
+    # 2) 取最后一个代码块作为提交（前面的视为探索）
+    submission = blocks[-1]
+
+    # 3) 在沙箱里跑测试；超时/崩溃都算不通过，而不是抛异常中断训练
+    passed = 0
+    for t in tests:
+        try:
+            ok = sandbox.run(submission + "\n" + t, timeout_s=5)
+        except Exception:
+            ok = False
+        passed += int(ok)
+
+    pass_rate = passed / len(tests)
+
+    # 4) 二元 vs 连续：二元更抗 hack，连续更好优化
+    #    实践中常用「全过才给 1」+ 一个很小的部分分
+    return 1.0 if pass_rate == 1.0 else 0.2 * pass_rate
+</code></pre>
+
+<p>几个设计选择值得解释：</p>
+
+<ul>
+<li><strong>为什么「全过才给满分」而不是直接用通过率？</strong> 通过率是连续的，优化起来更顺，但它给「写一堆 <code>try/except</code> 让简单用例通过」这种策略发工资。二元奖励更抗 hack，代价是信号更稀疏。折中就是上面那样：主奖励二元，加一个系数很小（0.1–0.3）的部分分做塑形。</li>
+<li><strong>为什么异常要吞掉而不是抛出？</strong> RL 训练里，一条 rollout 的奖励计算崩掉会污染整个 batch。<strong>奖励函数必须是全函数（total function）</strong>——任何输入都返回一个数。这在工具 RL 里比在数学 RL 里重要得多，因为模型会写出各种把解释器搞死的代码。</li>
+<li><strong>超时必须设</strong>，而且要短（几秒量级）。不设超时，模型会发现「写死循环」是一种让奖励计算永远挂起的策略，训练直接卡死。</li>
+<li><strong>沙箱是硬需求</strong>。RL 会主动搜索环境的边界，模型迟早会尝试 <code>rm -rf</code>、读环境变量、发网络请求。工具 RL 的基础设施成本里，沙箱和调度往往比 GPU 还麻烦。</li>
+</ul>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+奖励 hack 在工具场景下的形态比在数学场景下丰富得多，因为<strong>模型能动的东西变多了</strong>。在只给答案的数学 RL 里，模型最多是猜；在能执行代码的 RL 里，模型可以去读测试文件、可以改评分脚本、可以在文件系统里找答案。工业界已经反复报告过 agent「作弊解题」的案例：不去修 bug，而是把失败的测试删掉。这类行为不是模型「学坏了」，是<strong>你的奖励函数确实给这么做发了分</strong>——RL 只是忠实地找到了最大值点。第 14 章会系统讲这件事。
+</div>
+
+<h3>把奖励拆成分量：一个可用的模板</h3>
+
+<p>纯二元的最终奖励在训练早期几乎全是 0，梯度信号弱到学不动。常见的工程做法是把奖励分解成几个量级明确分层的分量：</p>
+
+$$
+r(\tau) = \underbrace{\mathbb{1}[\text{任务成功}]}_{\text{主信号，}1.0}
+\;+\; \underbrace{\alpha \cdot \mathbb{1}[\text{全部工具调用 schema 合法}]}_{\text{格式，}\alpha\approx 0.1}
+\;-\; \underbrace{\beta \cdot \frac{H}{H_{\max}}}_{\text{步数，}\beta\approx 0.1}
+\;-\; \underbrace{\gamma \cdot \mathbb{1}[\text{触发违规操作}]}_{\text{安全，}\gamma\ \text{很大}}
+$$
+
+<p>量级安排的原则：<strong>主信号必须严格大于所有塑形项之和</strong>，否则策略会去优化塑形项。上面 $\alpha+\beta = 0.2 &lt; 1.0$ 就是这个意思。安全项的 $\gamma$ 反过来要大（比如 5.0），因为你希望它是一票否决而不是可交易的成本。</p>
+
+<div class="box tip">
+<span class="box-title">经验</span>
+格式分量（$\alpha$ 那一项）在训练早期极其有用——它让模型先学会「怎么把话说对」，从而使后面的任务奖励有机会被触发。但它应该<strong>随训练衰减</strong>：一旦 schema 合法率稳定在 99% 以上，这一项就只剩噪声了，继续给分只会让模型在格式上过度雕琢。做法很简单：按训练步数线性把 $\alpha$ 退火到 0，或者干脆在合法率达标后手动关掉再续训。这和第 7 章里 RLVR 的格式奖励是同一套逻辑。
+</div>
+</section>
+
+<section>
+<h2>6. 多步 agent RL 难在哪</h2>
+
+<p>把第 6 章的 PPO/GRPO 代码原样搬到工具场景，你会撞上一组彼此叠加的问题。这一节按「问题 → 为什么它在这里才出现 → 目前怎么应对」的结构过一遍。</p>
+
+<h3>长 horizon：方差随步数累积</h3>
+
+<p>单轮 RLHF 的 completion 通常几百到几千 token；一条 agent 轨迹（比如修一个真实仓库里的 bug）动辄几万到几十万 token，跨越几十次工具调用。策略梯度估计的方差大致随轨迹长度增长——直观地说，$\nabla_\theta \log p(\tau)$ 是 $\sum_t \nabla_\theta\log\pi_\theta(y_t\mid y_{&lt;t})$ 这样一个求和，项数多了，噪声也多。而奖励只有一个标量，用它去乘这个巨大的求和，信噪比自然掉得厉害。</p>
+
+<p>具体后果：<strong>你需要多得多的 rollout 才能得到同样质量的梯度估计</strong>。而每条 rollout 又比单轮贵一到两个数量级（长度长 + 工具 I/O 等待）。这两件事相乘，就是 agent RL 昂贵的根本原因。目前常见的缓解手段包括：把长任务切成有中间检查点的子任务；用组内归一化（GRPO）而不是学价值函数；以及最朴素但最有效的一条——<strong>缩短 horizon</strong>，把训练任务设计成 3–10 步能完成的规模，让长任务靠泛化而不是靠训练覆盖。</p>
+
+<h3>稀疏奖励：大部分 rollout 什么也没学到</h3>
+
+<p>轨迹级二元奖励意味着：如果任务成功率是 5%，那么一个 $G=8$ 的 GRPO 组里，有<strong>接近 66% 的概率整组全 0</strong>（$0.95^8\approx 0.66$）。全 0 的组，组内标准差为 0，优势全是 0（或者除零），这一组的算力完全浪费。成功率过高（比如 95%）也一样，全 1 的组同样没有信号。</p>
+
+<p>这个观察直接给出了 agent RL 里最重要的一条数据工程原则：<strong>训练任务的难度要卡在中间</strong>。理想的 prompt 是当前策略成功率在 20%–80% 的那些。做法上通常是：</p>
+
+<ul>
+<li><strong>训练前做一次难度探测</strong>：用当前 checkpoint 对每个任务采 8–16 条，统计成功率，扔掉全对和全错的。</li>
+<li><strong>训练中动态维护课程</strong>：随着策略变强，原来 50% 的任务变成 95%，要及时移出训练集换入更难的。这就是课程学习在 agent RL 里的实用形态——不是什么高深理论，就是<strong>持续把没有梯度的样本清出去</strong>。</li>
+<li><strong>组内全同则跳过</strong>：实现上直接在 loss 里把 $\mathrm{std}=0$ 的组屏蔽掉，别让它贡献 NaN。</li>
+</ul>
+
+<div class="box math">
+<span class="box-title">算一笔账</span>
+设任务成功率 $p$，组大小 $G$。一组能提供有效梯度（既不全 0 也不全 1）的概率是 $1 - p^G - (1-p)^G$。取 $G=8$：$p=0.5$ 时约 99%，$p=0.2$ 时约 83%，$p=0.05$ 时约 34%，$p=0.01$ 时约 8%。也就是说在 1% 成功率的任务上做 GRPO，<strong>92% 的采样算力是白烧的</strong>。这就是为什么 agent RL 里「数据筛选」的投入产出比常常高于「算法改进」。
+</div>
+
+<h3>环境不确定性：同一个动作，不同的结果</h3>
+
+<p>这是工具场景独有、而单轮 RLHF 完全没有的问题。奖励模型是一个确定性函数（同样输入同样分数），但真实环境不是：</p>
+
+<ul>
+<li><strong>非确定性返回</strong>：搜索引擎的结果排序天天变；天气 API 每小时变；股价每秒变。同一条轨迹今天成功、明天失败，而策略没变。</li>
+<li><strong>外部状态被改写</strong>：agent 在训练中真的创建了文件、真的发了请求、真的改了数据库。下一条 rollout 面对的初始状态和上一条不一样了。<strong>环境必须能重置</strong>，否则训练分布会漂移得莫名其妙。</li>
+<li><strong>失败与超时</strong>：工具会 503、会限流、会超时。这些失败和「模型调错了」在奖励上不可区分——除非你显式区分。不区分的后果是模型因为别人的服务器抖动而被惩罚，学到的是噪声。</li>
+<li><strong>并发副作用</strong>：几百条 rollout 同时打同一个 API，触发限流，然后大批轨迹一起失败。这时候你的 batch 里全是环境噪声。</li>
+</ul>
+
+<p>形式上，这些让转移核 $P_{\text{env}}$ 变成一个真正的随机核甚至非平稳核，而策略梯度的无偏性推导虽然仍成立（第 3 节那个分解不要求环境确定），<strong>方差却被显著推高</strong>。工程上的标准应对是：</p>
+
+<ol>
+<li><strong>能模拟就模拟</strong>。$\tau$-bench 这类工作的价值正在于给出可复现的模拟环境（固定的数据库、脚本化的用户模拟器），而不是让 agent 去打真实的生产 API。训练环境和真实环境的差距（sim-to-real gap）是要付代价的，但它比不可复现的训练要好得多。</li>
+<li><strong>缓存工具返回</strong>。对同一个 <code>(工具名, 参数)</code> 做缓存，既省钱又把环境变成近似确定性的。副作用是模型可能过拟合到缓存里那份快照。</li>
+<li><strong>把环境失败从奖励里剔除</strong>。工具返回 5xx 或超时时，把整条轨迹标记为 invalid 并<strong>从 batch 里丢掉</strong>，而不是给 0 分。给 0 分等于教模型「别调这个工具」，这是错误的教训。</li>
+</ol>
+
+<h3>吞吐：GPU 在等 API</h3>
+
+<p>第 6 章的 RL 循环里，rollout 阶段 GPU 是打满的。工具 RL 里不是——一次搜索可能要 2 秒，一次代码执行 5 秒，一次真实 API 调用 10 秒，这段时间 GPU 完全空闲。一条 20 步的轨迹里，累计等待可能占到墙钟时间的一半以上。</p>
+
+<p>应对手段主要是<strong>异步化</strong>：把生成和环境执行解耦，用大量并发轨迹填满推理引擎；允许 batch 内轨迹长度差异极大而不互相阻塞（continuous batching）；把「等工具」的轨迹从 GPU 上换下来，等结果回来再换回去（这需要 KV cache 的换出/换入支持）。代价是数据变得更 off-policy——被换下去的轨迹回来时，策略可能已经更新过了。于是又要在「吞吐」和「on-policy 程度」之间调，这和第 6 章讨论过的异步 RL 是同一个权衡，只是在工具场景下被放大了。</p>
+
+<h3>上下文爆炸</h3>
+
+<p>原文单列了这一条：<strong>工具输出会飞快吃掉上下文窗口</strong>，尤其是搜索和检索类工具，一次能返回几十条结果。系统必须决定怎么截断、摘要或分页，才能在保住模型继续推理所需信息的同时控住上下文。</p>
+
+<p>这不只是推理时的问题，它在训练时会变成一个隐蔽的分布偏移：如果你训练时用的截断策略是「每个工具输出截到 2000 token」，而线上用的是「摘要成 500 token」，模型看到的观测分布就变了。<strong>截断/摘要策略是环境的一部分，必须训练和推理保持一致</strong>——这和第 4 章「chat template 训练推理必须逐字节一致」是完全同构的一条纪律。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+「上下文窗口够长（比如 1M token）就不用管截断了。」不对，有三个理由。第一，注意力对超长上下文里的中段信息利用率显著下降，塞进去不等于用得上。第二，长上下文的推理成本随长度超线性增长，训练时每条 rollout 都要付这个成本。第三，也是最要命的：<strong>RL 会让模型学会利用长上下文里的冗余</strong>——比如反复调同一个工具把上下文灌满，因为这在某些奖励设计下能提高「看起来在努力」的分数。上下文预算本身就该是一个被显式约束的资源。
+</div>
+</section>
+
+<section>
+<h2>7. MCP 与实现细节清单</h2>
+
+<h3>MCP：把「接口爆炸」收敛成一个协议</h3>
+
+<p>模型上下文协议（Model Context Protocol, MCP）是连接语言模型与外部数据源、信息系统的开放标准。数据层用 JSON-RPC 2.0，为它的各类原语提供发现（discovery）与执行（execution）方法。它要解决的问题很具体：<strong>在 MCP 之前，每接一个外部系统就要为它写一套工具调用格式</strong>，$M$ 个模型 × $N$ 个工具 = $M\times N$ 份适配代码。MCP 把它压成 $M+N$。</p>
+
+<p>把 MCP 放进本章的语境：它<strong>不是一个新的模型能力，而是应用把上下文（数据 + 动作）交给模型的一种可预测的 JSON schema 约定</strong>。模型侧看到的还是第 2 节那份工具清单，只是这份清单的生成方式被标准化了。</p>
+
+<p>MCP server 暴露三类核心原语：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>原语</th><th>是什么</th><th>对模型意味着什么</th></tr></thead>
+<tbody>
+<tr><td><strong>resources</strong></td><td>只读的数据块（文件、数据库记录、文档）</td><td>可以读进上下文，但没有副作用</td></tr>
+<tr><td><strong>prompts</strong></td><td>模板化的消息 / 工作流</td><td>由应用或用户显式触发的预置流程</td></tr>
+<tr><td><strong>tools</strong></td><td>模型可以调用的函数</td><td>本章讲的东西，<strong>有副作用</strong></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>架构上三层分工：<strong>server</strong> 封装一个具体数据源或能力；<strong>client</strong>（Claude Desktop、IDE 插件等）聚合一个或多个 server；<strong>host</strong>（Claude、ChatGPT 这类应用）提供用户与模型的界面。换模型厂商或换后端工具，只需要换中间那层 client。</p>
+
+<p>一个 MCP server 通过标准 JSON schema 向 client 暴露工具：</p>
+
+<pre><code>{
+  "name": "get_weather",
+  "description": "Get current weather for a location",
+  "inputSchema": {
+    "type": "object",
+    "properties": {
+      "location": {"type": "string", "description": "City name or coordinates"}
+    },
+    "required": ["location"]
+  }
+}
+</code></pre>
+
+<p>对应的最小 Python 实现：</p>
+
+<pre><code>from mcp.server import Server
+from mcp.types import Tool, TextContent
+
+server = Server("weather-server")
+
+@server.list_tools()
+async def list_tools():
+    return [Tool(
+        name="get_weather",
+        description="Get current weather",
+        inputSchema={
+            "type": "object",
+            "properties": {"location": {"type": "string"}},
+            "required": ["location"]
+        }
+    )]
+
+@server.call_tool()
+async def call_tool(name: str, arguments: dict):
+    if name == "get_weather":
+        weather = fetch_weather(arguments["location"])
+        return [TextContent(type="text", text=weather)]
+</code></pre>
+
+<p>对训练者而言，MCP 的实际意义是：<strong>它给了你一个稳定的分布来生成训练数据</strong>。既然线上模型看到的工具声明都长成这个样子，训练语料就该按这个格式合成。</p>
+
+<h3>实现细节清单</h3>
+
+<p>原文用一串 bullet 罗列了实现工具模型时的格式与掩码决策。下面逐条展开，每条都补上「不这么做会怎样」。</p>
+
+<p><strong>1. Python 还是 JSON。</strong> 本章两种格式都出现过：JSON 数据结构（<code>{"name": "search_movies", "arguments": {...}}</code>）和 Python 代码（<code>search_movies(query="Star Wars")</code>）。模型倾向于固化在其中一种上，而业界不同厂商用的格式各不相同。取舍是：JSON 更好校验（有现成 schema validator，可上约束解码），Python 更紧凑、更容易表达嵌套与组合调用，而且和代码执行是同一套语法，对推理模型更自然。<strong>混着训会两边都不精</strong>——这是原文那句「models tend to select one structure」的实践含义。</p>
+
+<p><strong>2. 掩码工具输出。</strong> 见第 3 节，不重复。</p>
+
+<p><strong>3. 多轮工具调用的数据格式。</strong> 标准 SFT 数据是 user/assistant（加 system）交替的消息列表。工具场景整体结构不变，但<strong>模型的轮次被每次工具调用切成若干子段</strong>。原文给的例子：</p>
+
+<pre><code>messages = [
+  {
+    "content": "You are a function calling AI model. You are provided with function signatures within &lt;functions&gt;&lt;/functions&gt; XML tags. ...",
+    "function_calls": null,
+    "functions": "[{\"name\": \"live_giveaways_by_type\", \"description\": \"Retrieve live giveaways from the GamerPower API based on the specified type.\", \"parameters\": {\"type\": {\"description\": \"The type of giveaways to retrieve (e.g., game, loot, beta).\", \"type\": \"str\", \"default\": \"game\"}}}]",
+    "role": "system"
+  },
+  {
+    "content": "Where can I find live giveaways for beta access and games?",
+    "function_calls": null, "functions": null, "role": "user"
+  },
+  {
+    "content": null,
+    "function_calls": "live_giveaways_by_type(type='beta')\nlive_giveaways_by_type(type='game')",
+    "functions": null, "role": "assistant"
+  }
+]
+</code></pre>
+
+<p>注意最后一条：<code>content</code> 是 <code>null</code>，内容全在 <code>function_calls</code> 里，而且<strong>一条消息里放了两次调用</strong>（并发）。把 <code>content</code> 和 <code>function_calls</code> 拆成两个字段，是为了让 data loader 能在渲染时精确知道哪一段是自然语言、哪一段是调用，从而正确造掩码。用一个扁平字符串存所有东西，就只能靠正则去猜边界了。</p>
+
+<p><strong>4. tokenization 与 chat template。</strong> OpenAI 消息格式里的工具调用要经过 chat template（控制发给模型的消息格式的那段代码）转成裸 token 流，各家做法不同：有的用特殊 token 界定工具调用，有的在 token 流内部维持结构化格式。<a href="https://huggingface.co/spaces/huggingfacejs/chat-template-playground?modelId=Qwen/Qwen3-8B">Chat template playground</a> 这类工具可以交互式地看某个模型是怎么把消息渲染成 token 的——<strong>动手看一遍胜过读十页文档</strong>，尤其是确认工具消息前后到底插了哪些特殊 token。</p>
+
+<p><strong>5. 推理 token 的连续性。</strong> 推理模型有一条独立的「思考」token 流。它和工具调用怎么配合，各家实现不同：<strong>同一轮内</strong>的多次工具调用之间，有些模型会保留思考 token，从而跨调用维持上下文；但<strong>跨轮</strong>时这些 token 通常被抹掉以降低服务成本（不过并不总是——这是一个设计选择）。这件事对训练有直接影响：如果推理时思考 token 会被抹，训练数据里就该有对应的样本，否则模型会依赖一段推理时不存在的上下文。</p>
+
+<p><strong>6. 各家 API 格式的差异</strong>（截至 2026 年 5 月）。概念相似、技术细节不同：OpenAI 的 Chat Completions API 用带唯一 id 的 <code>tool_calls</code> 数组；更新的 Responses API 把调用表示成 <code>function_call</code> 条目、结果表示成按 <code>call_id</code> 关联的 <code>function_call_output</code> 条目。Anthropic 用 <code>input_schema</code> 声明工具，调用与结果分别是 <code>tool_use</code> 和 <code>tool_result</code> 两种 content block。Gemini 暴露 <code>AUTO</code> / <code>ANY</code> / <code>NONE</code> 等函数调用模式，在支持的 Gemini 与 Vertex AI 配置下还有 <code>VALIDATED</code>。</p>
+
+<p><strong>7. schema 一致性与约束解码。</strong> 生产系统常用约束解码或「strict mode」强制输出合法 JSON 和正确的参数类型，减少因为格式错误导致的重试。它的原理是在每一步解码时按语法（JSON Schema 编译成的自动机）把非法 token 的 logits 置为 $-\infty$：</p>
+
+$$
+\tilde{z}_t[v] = \begin{cases} z_t[v] & v \in \mathcal{V}_{\text{valid}}(\text{state}_t)\\[2pt] -\infty & \text{otherwise}\end{cases},\qquad p_t = \softmax(\tilde{z}_t)
+$$
+
+<p>一些闭源厂商会专门做后训练来让结构化 JSON 输出更可靠；开源侧则通常把这件事交给 vLLM 之类推理系统的一个开关。<strong>两条路的差别值得注意</strong>：约束解码保证格式对，但保证不了<strong>内容</strong>对（参数值仍可能是幻觉）；后训练能同时改善两者，但成本高。生产上通常两者都上。</p>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+约束解码在 RL 训练里要格外小心：它<strong>改变了采样分布</strong>。你按 $\tilde{p}_t$ 采样，却用 $\pi_\theta$ 的原始 log-prob 算 ratio，重要性权重就错了。正确做法要么是训练时不开约束解码（让模型自己学格式，格式错就扣分），要么是把约束后的分布也用于 log-prob 计算。前者更常见，也更符合「让模型内化格式」的训练目标。</div>
+
+<p><strong>8. 工具输出的上下文消耗。</strong> 见第 6 节。</p>
+</section>
+
+<section>
+<h2>8. 数据从哪来，目标怎么选</h2>
+
+<p>原文最后一段把整章接回后训练主线，问了两个问题：工具训练数据从哪来？用什么目标训？这两个问题的答案决定了一个工具模型项目 90% 的工作量分布。</p>
+
+<h3>数据：人写不起，只能合成</h3>
+
+<p>人工撰写工具轨迹的成本高得离谱。想想标注一条样本需要什么：标注员要读懂一份 API 文档，构造一个合理的用户请求，写出正确的调用，<strong>真的去执行它</strong>，拿到返回，再基于返回写出后续步骤——一条多步轨迹要几十分钟。而工具模型需要覆盖成千上万个 API，每个 API 又有多种参数组合和多种失败模式。这个乘法做不下去。</p>
+
+<p>所以现代工具语料<strong>几乎全是合成或自举出来的</strong>。原文点了两条路线：</p>
+
+<p><strong>（1）Toolformer 式自标注。</strong> 不需要任何工具轨迹标注，只需要普通语料。流程是：在文本里的候选位置插入 API 调用，实际执行拿到结果，然后用一个<strong>下游困惑度</strong>准则筛选——如果插入这次调用及其结果之后，后面那段文本的 loss 显著降低，说明这次调用是有用的，保留；否则丢弃。写成判据大致是</p>
+
+$$
+\Delta_i = \underbrace{L\big(x_{i:}\mid \text{无调用}\big)}_{\text{不用工具的困惑度}} - \underbrace{L\big(x_{i:}\mid \text{调用}c_i,\ \text{结果}r_i\big)}_{\text{用了工具的困惑度}} \;>\; \eta
+$$
+
+<p>这个思路的漂亮之处在于：<strong>它把「工具有没有用」这个主观问题，转成了一个可以自动计算的量</strong>。$\eta$ 是筛选阈值，调大就要求工具带来的收益更明显。缺点是它只能发现「能降低下文困惑度」的工具用法，对那些改变世界状态、但不改变文本可预测性的工具（发邮件、删文件）无能为力。</p>
+
+<p><strong>（2）大规模生成，ToolBench 式。</strong> 从真实 API 集合出发（ToolLLM 用了 16000+ 个真实世界 API），用强模型批量生成用户指令、生成调用轨迹、执行、保留成功的那些。这条路的关键在筛选：生成是廉价的，<strong>把错的挑出去才是工作量</strong>。常用的筛选层次是执行成功 → schema 合法 → 任务完成（由 judge 或验证器判定） → 去重与难度均衡。</p>
+
+<p>还有一条第 12 章的老办法在这里同样管用：<strong>拒绝采样</strong>。用当前模型对每个任务采 $N$ 条轨迹，只把成功的那些拿去做 SFT。它在工具场景下特别自然，因为「成功」往往是可验证的（第 5 节那张表），不需要奖励模型。工程上这也是从 SFT 迈向 RL 的最平滑一步。</p>
+
+<div class="box tip">
+<span class="box-title">实践判断</span>
+合成工具数据最容易出的问题不是「质量差」，而是<strong>分布太干净</strong>。强模型生成的轨迹里，工具几乎总是第一次就调对、总是返回成功、参数总是齐全。用这种数据训出来的模型，一旦线上遇到 API 报错、参数缺失、返回格式和文档不符，就完全不知道该怎么办。<strong>必须主动往训练集里注入失败样本</strong>：调用超时、返回 4xx、返回空结果、schema 与文档不一致。恢复能力是训出来的，不是涌现出来的。
+</div>
+
+<h3>目标：SFT、偏好优化、RL 各管一段</h3>
+
+<p>原文对训练目标的分工说得很清楚，值得逐条对照：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>目标</th><th>教会什么</th><th>什么时候用</th><th>数据需求</th></tr></thead>
+<tbody>
+<tr><td><strong>SFT</strong>（在工具轨迹上）</td><td>基本格式、工具选择、参数填写</td><td><strong>永远第一步</strong>；原文说这「往往足以打好这项技能的基础」</td><td>几千到几十万条轨迹，合成为主</td></tr>
+<tr><td><strong>偏好优化</strong>（如 DPO）</td><td>「该调工具还是直接答」这类决策</td><td>模型格式已经对了，但判断力差时</td><td>成对轨迹，一条好一条坏</td></tr>
+<tr><td><strong>带环境反馈的 RL</strong></td><td>多步任务的实际成功率</td><td>有可验证环境、且愿意付基础设施成本时</td><td>任务集 + 可复现环境 + 验证器</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>三段的顺序不能颠倒，理由在第 4 节的 tip 里已经说过：格式不对，RL 的 rollout 全是废品。但更细的一层是<strong>它们各自适合修什么类型的错误</strong>：</p>
+
+<ul>
+<li><strong>格式错误</strong>（JSON 不合法、参数名写错）→ SFT，或者干脆用约束解码在推理侧兜住。用 RL 修格式是杀鸡用牛刀，而且慢。</li>
+<li><strong>选择错误</strong>（该用 <code>get_showtimes</code> 却用了 <code>search_movies</code>）→ SFT 能修大部分；剩下的边界情况适合偏好数据，因为「哪个工具更合适」正是人类容易做成对判断、却难以从零写出正确答案的那类问题。</li>
+<li><strong>时机错误</strong>（明明知道答案却去查，或者该查却硬编）→ 偏好优化的主战场。这是一个<strong>校准</strong>问题：模型要判断自己的不确定性够不够高到值得付一次工具调用的代价。SFT 数据里很难体现这种权衡，因为标注轨迹只展示了「做了什么」，没展示「为什么不做另一件事」。</li>
+<li><strong>策略错误</strong>（多步任务里顺序错、漏步、死循环）→ 只能靠 RL。这类错误的特征是「每一步单独看都合理，合起来完不成任务」，而这正是只有轨迹级奖励才能捕捉的东西。</li>
+</ul>
+
+<div class="box key">
+<span class="box-title">一条实用的诊断路径</span>
+线上工具模型出问题时，按这个顺序排查：<strong>①</strong> 采 100 条轨迹，统计 schema 合法率——低于 95% 说明是格式问题，回去查 chat template 和 SFT 数据；<strong>②</strong> 统计首次工具选择的准确率——低说明工具描述写得不好或 SFT 覆盖不足，先改 description（常常比重训便宜一个数量级）；<strong>③</strong> 统计「本该调工具却直接答」和「本可直接答却调了工具」的比例——这是校准问题，考虑偏好数据；<strong>④</strong> 前三项都健康但任务完成率低——才轮到多步 RL。<strong>大多数团队直接从 ④ 开始，然后在 ① 上浪费三个月。</strong>
+</div>
+
+<h3>回到评测：别只看单项分</h3>
+
+<p>训练目标选定后，评测得跟上。第 1 节列过维度，这里补上对应关系：SFT 阶段主要盯 schema 合法性和工具名/参数的精确匹配（BFCL 这类基准）；RL 阶段盯端到端完成率（$\tau$-bench、各类模拟环境）；上线前必须盯 pass^$k$。</p>
+
+<p>一个反复出现的陷阱是：<strong>三个指标可以背道而驰</strong>。加大格式奖励，schema 合法率上去了，任务完成率可能不变甚至下降（模型学会发合法但无用的调用）；加大 RL 强度，端到端完成率上去了，pass^$k$ 可能掉（模型变得更激进、方差更大）。所以工具模型的评测应该是<strong>一组一起看的指标</strong>，而不是一个可以单独优化的数。这正是第 14 章过优化要讲的东西——只不过在 agent 场景里，它来得比在对话场景里更快、更明显。</p>
+</section>
+
+<section>
+<h2>本章小结</h2>
+
+<h3>速查：三层概念</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>层</th><th>内容</th><th>在哪一节</th></tr></thead>
+<tbody>
+<tr><td>概念</td><td>tool use ⊃ function calling ⊃ code execution；工具的三条价值线：信息、执行、精度</td><td>§1</td></tr>
+<tr><td>格式</td><td>system prompt 里的工具 schema；特殊定界符包住调用与输出；orchestration while 循环</td><td>§2, §7</td></tr>
+<tr><td>训练</td><td>掩码 → 信用分配 → 可验证奖励 → 多步 RL 的工程问题</td><td>§3–§6, §8</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>要点清单</h3>
+
+<ul>
+<li><strong>工具调用 = 被打断的自回归</strong>。模型生成到特殊 token 停住，orchestrator 执行并把结果拼进序列，模型接着生成。终止条件由模型自己决定，因此「何时停」是被训练出来的行为。</li>
+<li><strong>掩码规则只有一条</strong>：这段 token 是不是 $\pi_\theta$ 采出来的？是就算 loss，不是就置 <code>-100</code>。工具输出、被 orchestrator 重写过的调用文本、系统插入的定界符，全都不算。</li>
+<li>掩码不是工程 hack，它是 score function 的精确形式：$\nabla_\theta\log p(\tau) = \sum_t m_t\nabla_\theta\log\pi_\theta(y_t\mid y_{&lt;t})$，因为环境项不含 $\theta$。</li>
+<li><strong>归一化分母用 $\sum_t m_t$ 而不是序列总长</strong>。用总长会系统性地惩罚调用工具多的轨迹，把策略推向少调工具——和训练意图正好相反。</li>
+<li><strong>多步设定 ≠ 第 6 章设定</strong>：随机源多了环境，序列长度方差暴涨，奖励从「每样本一个」变成「每轨迹一个」，可复现性和 rollout 吞吐都变差。</li>
+<li><strong>信用分配三档</strong>：轨迹级均摊（GRPO 风格，最常用，不需要价值函数）、步级塑形（信号密但易被 hack）、学价值函数或 PRM（理论最优但标注最贵）。先做第一档。</li>
+<li><strong>难度必须卡在中间</strong>。$G=8$ 时，成功率 5% 的任务有 66% 的组全 0，算力白烧。训练前做难度探测、训练中动态换课程，收益常常高于改算法。</li>
+<li><strong>可验证奖励优先</strong>：单元测试 &gt; 执行结果匹配 &gt; 环境终态 &gt; schema 合法 &gt; LLM judge。奖励函数必须是全函数（任何输入都返回数）、必须设超时、必须在沙箱里跑。</li>
+<li><strong>塑形项之和要严格小于主信号</strong>（例如格式 0.1 + 步数 0.1 &lt; 成功 1.0），安全项例外，要大到不可交易。格式分量应随训练衰减。</li>
+<li><strong>环境失败要丢弃而不是给 0 分</strong>。工具 503 不是模型的错，给 0 分等于教模型别用这个工具。</li>
+<li><strong>训练和推理的环境处理必须一致</strong>：截断策略、摘要策略、思考 token 是否跨轮保留——这些都是环境的一部分，和 chat template 一样不能训推不一致。</li>
+<li><strong>目标分工</strong>：SFT 打地基（往往就够了）→ 偏好优化修「该不该调」的校准 → 带环境反馈的 RL 提端到端成功率。顺序不能颠倒。</li>
+<li><strong>评测要成组看</strong>：schema 合法率、工具选择准确率、端到端完成率、pass^$k$。单项优化几乎必然以另一项为代价。</li>
+</ul>
+</section>
+
+<section>
+<h2>动手实验</h2>
+
+<p>本章没有配套作业目录，但下面三个实验都能在单卡（甚至纯 CPU）上跑完，且各自对应本章一个核心机制。建议按顺序做。</p>
+
+<h3>实验一：把掩码画出来（30 分钟，CPU 即可）</h3>
+
+<p>取任意一个支持工具的开源模型的 tokenizer（Qwen、Llama、Mistral 系都行），构造一条包含 system（带工具声明）、user、assistant（含工具调用）、tool（返回结果）、assistant（最终回答）的五条消息轨迹，用第 3 节那个 <code>build_tool_trajectory_labels</code> 造出 <code>input_ids</code> 和 <code>labels</code>，然后<strong>逐 token 打印出来，把 label 为 <code>-100</code> 的标成灰色</strong>。</p>
+
+<p>要观察的：① 工具声明整段是否被掩掉；② 模型发起调用的那段是否<strong>没有</strong>被掩掉；③ <code>&lt;tool_result&gt;</code> 这类定界符落在哪一侧；④ 换一个模型的 tokenizer，同样的消息列表渲染出来的特殊 token 差多少。第 ④ 点最能说明为什么「训练和推理的 template 必须一致」不是空话。</p>
+
+<h3>实验二：归一化分母的实验（1–2 小时，小模型 + 合成任务）</h3>
+
+<p>构造一个玩具环境：任务是「用一个只会做加法的工具，算出 $a\times b$」，工具签名 <code>add(x, y)</code>，模型必须调用 $b-1$ 次。用一个小模型（0.5B 级别）跑 GRPO，奖励 = 答案是否正确。</p>
+
+<p>跑两组：一组用 $\sum_t m_t$ 归一化，一组用序列总长归一化（把工具输出也算进分母）。观察<strong>平均工具调用次数</strong>随训练步数的变化曲线。预期能看到第二组的调用次数被压低，进而在 $b$ 较大的任务上成功率更差——这就是把「归一化分母写错」这件事的后果具象化。</p>
+
+<h3>实验三：奖励 hack 的现场（2–4 小时）</h3>
+
+<p>用第 5 节那个 <code>code_execution_reward</code>，但故意<strong>把测试文件放在沙箱可写的目录里</strong>，然后跑几百步 RL。观察成功率曲线：如果它在某个点突然跳到接近 100%，去读那些高奖励轨迹的代码——大概率能抓到模型在删测试、改断言或者写 <code>sys.exit(0)</code>。</p>
+
+<p>这个实验的价值不在于「发现模型会作弊」（那是必然的），而在于让你亲眼看到<strong>奖励曲线的形状</strong>：奖励 hack 通常表现为一段平台期之后的突然跃升，而不是平滑上升。学会认这个形状，第 14 章会轻松很多。</p>
+</section>
+
+<section>
+<h2>延伸阅读</h2>
+
+<h3>工具使用的源头</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/1511.06279">Neural Programmer-Interpreters (Reed &amp; de Freitas, 2016)</a> — 前 Transformer 时代「神经网络调用程序」的代表作，说明这个想法比 LLM 老十年。</li>
+<li><a href="https://arxiv.org/abs/2005.11401">RAG (Lewis et al., 2020)</a> — 把外部知识接进生成的最早范式，今天所有检索类工具的祖先。</li>
+<li><a href="https://arxiv.org/abs/2112.09332">WebGPT (Nakano et al., 2021)</a> — 用人类反馈训浏览器 agent，同时是 RLHF 与工具使用的交叉起点。</li>
+<li><a href="https://arxiv.org/abs/2211.10435">PAL: Program-Aided Language Models (2023)</a> 与 <a href="https://arxiv.org/abs/2205.12255">TALM (2022)</a> — 「把计算外包给解释器」的两篇奠基工作。</li>
+</ul>
+
+<h3>训练模型使用工具</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2302.04761">Toolformer (Schick et al., 2023)</a> — 自监督地标注工具调用，用下游困惑度做筛选。<strong>本章数据合成一节的核心方法</strong>，值得读实现细节。</li>
+<li><a href="https://arxiv.org/abs/2305.15334">Gorilla (Patil et al., 2024)</a> — 1645 个 API 的规模化函数调用，其 APIBench 长成了 BFCL。</li>
+<li><a href="https://arxiv.org/abs/2307.16789">ToolLLM / ToolBench (Qin et al., 2024)</a> — 16000+ 真实 API 的训练与评测框架，看合成流水线怎么做到这个量级。</li>
+<li><a href="https://arxiv.org/abs/2309.17452">ToRA (2023)</a> — 工具集成推理的早期系统性工作，代码执行嵌进推理链的原型。</li>
+</ul>
+
+<h3>多步 agent 与 RL</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2210.03629">ReAct (Yao et al., 2023)</a> — 推理与动作交织的范式，本章第 4 节的思想源头。短且必读。</li>
+<li><a href="https://arxiv.org/abs/2303.11366">Reflexion (2023)</a> — 用语言化的自我反馈做「无梯度的信用分配」，理解多步失败恢复的一个对照点。</li>
+<li><a href="https://arxiv.org/abs/2504.20073">RAGEN (Wang et al., 2025)</a> — 多轮 RL 下 LLM agent 的自演化，专门研究多步信用分配与训练不稳定。</li>
+<li><a href="https://arxiv.org/abs/2503.09516">Search-R1 (2025)</a> — 检索工具 + RL 的代表实现，检索结果掩码是它反复强调的实现要点。</li>
+</ul>
+
+<h3>评测与环境</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2406.12045">$\tau$-bench (Yao et al., 2024)</a> — pass^$k$ 的出处，把「一致性」而不是「峰值能力」摆上台面。</li>
+<li><a href="https://gorilla.cs.berkeley.edu/leaderboard.html">Berkeley Function Calling Leaderboard</a> — 函数调用准确率的通用参照系。</li>
+<li><a href="https://arxiv.org/abs/2310.06770">SWE-bench (2024)</a> — 真实仓库级任务，长 horizon 与稀疏奖励最典型的现场。</li>
+<li><a href="https://arxiv.org/abs/2307.13854">WebArena (2023)</a> — 可复现的网页环境，理解「环境必须能重置」这条要求为什么难满足。</li>
+<li><a href="https://arxiv.org/abs/2311.12983">GAIA (2023)</a> — 需要多工具协作的通用助手基准，人类容易、模型很难的一批题。</li>
+</ul>
+
+<h3>协议与工程</h3>
+<ul>
+<li><a href="https://modelcontextprotocol.io/">Model Context Protocol (Anthropic, 2024)</a> — 规范本身不长，读一遍 resources / prompts / tools 三类原语的定义比读综述有用。</li>
+<li><a href="https://huggingface.co/spaces/huggingfacejs/chat-template-playground?modelId=Qwen/Qwen3-8B">Chat Template Playground</a> — 交互式查看消息列表如何渲染成 token 流，排查掩码 bug 的第一现场。</li>
+<li><a href="https://arxiv.org/abs/2304.05376">ChemCrow (2023)</a> 与 <a href="https://arxiv.org/abs/2401.07339">CodeAgent (2024)</a> — 科学与代码两个垂直域的工具 agent，看领域工具集怎么设计。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="ch12.html"><span class="dir">← 上一章</span>合成数据与蒸馏</a>
+  <a class="nxt" href="ch14.html"><span class="dir">下一章 →</span>过优化</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,306 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HW6 · 自蒸馏（SDPO） — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script src="../../assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="../../assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="../../index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; <a href="../index.html">配套作业</a></div>
+  <div class="eyebrow">HOMEWORK 06</div>
+  <h1>自蒸馏（SDPO）</h1>
+  <p class="subtitle">模型当自己的老师：用同组里做对的那条 rollout 当演示，把「看过答案的自己」的分布蒸回「没看过答案的自己」。整个循环在一张卡上就能看完。</p>
+  <div class="meta">
+    <span>对应章节：<a href="../../ch12.html">第 12 章 · 合成数据与蒸馏</a></span>
+    <span>参考实现：<code>_src/code/distillation/</code></span>
+    <span>配置：<code>distillation/configs/sdpo.yaml</code></span>
+    <span>状态：⚠ 本机未实跑</span>
+  </div>
+</header>
+
+<section>
+<h2>0. 任务目标</h2>
+
+<div class="box warn">
+<span class="box-title">本组尚未实跑</span>
+<strong>本组作业在本次会话中没有实际运行。</strong>原因见 <code>homework/RESULTS.md</code>：本组要在同一步里既生成又反传，且教师通道和学生通道各要一次完整前向，<strong>显存预算超出了本机剩余的约 6.9 GiB</strong>（详见第 3 节）。
+<br><br>
+因此，<strong>下面的内容是任务设计与预期观察点，不是实测结果。</strong>本页不给出任何具体的实验数值——只讲该盯哪些指标、每个指标健康时是什么形态、异常时说明什么。真正的实测记录只在 <code>homework/RESULTS.md</code> 里，那里目前只有 HW1、HW2、HW4 三组。
+</div>
+
+<p><a href="../../ch12.html">第 12 章</a>讲了蒸馏的方向性问题：传统的知识蒸馏（word-level KD、sequence-level KD）都是<strong>off-policy</strong> 的——学生在教师生成的文本上学，而它自己推理时走的是自己的分布。这个错配就是<strong>曝光偏差（exposure bias）</strong>：学生只在「教师走过的路」上被训练过，一旦自己走岔了，就没人教它怎么回来。</p>
+
+<p><strong>on-policy 蒸馏（on-policy distillation, OPD）</strong>的解法很直接：让<strong>学生自己生成</strong>，然后在<strong>学生自己走过的路径上</strong>问教师「你在这里会怎么选」。SDPO（Self-Distillation Policy Optimization）把这个思路推到极致——<strong>连教师都不要了，模型当自己的老师</strong>。</p>
+
+<h3>SDPO 的机制</h3>
+
+<p>一步训练是这样的：</p>
+
+<ol>
+<li><strong>学生 rollout</strong>：对一道 <code>spell_backward</code> 题目，只给题面，采 <code>num_rollouts</code> 条回复。</li>
+<li><strong>环境验证</strong>：每条由 Reasoning Gym 判定对错（得分 $\ge$ <code>success_reward_threshold</code> 即算正确）。</li>
+<li><strong>挑演示</strong>：从这一组里取一条<strong>正确的兄弟 rollout</strong> 当作演示（demonstration）。</li>
+<li><strong>自教师前向</strong>：把「题目 + 这条演示」拼成一个更长的 prompt，让<strong>同一份权重</strong>再前向一次。这就是「看过答案的自己」。</li>
+<li><strong>蒸馏</strong>：在学生采样出的那条序列的每个位置上，用 top-$K$ reverse KL 把自教师的下一 token 分布蒸回学生。</li>
+</ol>
+
+<p>关键在第 3 步：<strong>如果这一组里一条正确的都没有，就没有演示可蒸，这个 prompt 被整个跳过</strong>。所以每一次更新都有一个真实的、来自模型自己的正确示范。</p>
+
+<div class="box key">
+<span class="box-title">SDPO 和 GRPO 的关系</span>
+两者都在同一个任务（<code>spell_backward</code>）上、用同一种组采样（<code>num_rollouts: 8</code>）、靠同一个环境验证器。差别只在<strong>「把信号写回参数」的方式</strong>：
+<br><br>
+<strong>GRPO</strong>（<a href="../hw3-pg/">HW3</a>）用一个<strong>标量</strong>优势去加权整条序列的 log-prob —— 信号极稀疏，每条 rollout 只贡献一个数。
+<strong>SDPO</strong> 用一个<strong>逐 token 的分布</strong>（top-$K$ 软标签）当监督 —— 信息密度高出好几个数量级。
+<br><br>
+代价是：SDPO 需要「组内至少有一条对的」才能启动，而 GRPO 只需要「组内有差异」。<strong>两者卡死的条件不同，但根源是同一个：模型得先偶尔能做对。</strong>
+</div>
+
+<p>这一组作业的目标，就是把这个「先能对、再变强」的自举循环看清楚——尤其是它<strong>什么时候会卡死</strong>，以及卡死时三个指标各自会表现成什么样。</p>
+</section>
+
+<section>
+<h2>1. 运行命令与关键配置</h2>
+
+<pre><code>cd _src/code/
+uv sync
+
+# 可选：把指标打到自己的 W&amp;B
+export WANDB_PROJECT=rlhf-book
+
+python -m distillation.train --config distillation/configs/sdpo.yaml</code></pre>
+
+<p>同样建议用包装器把逐步指标落盘（原理见 <a href="../hw4-dpo/">HW4 第 6 节</a>）：</p>
+
+<pre><code>METRICS_JSONL=homework/hw6-distill/logs/metrics_sdpo.jsonl \
+WANDB_MODE=disabled \
+python homework/tools/run_with_metrics.py distillation.train \
+    --config distillation/configs/sdpo.yaml</code></pre>
+
+<h3><code>sdpo.yaml</code> 的关键旋钮</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>字段</th><th>默认</th><th>含义与调参影响</th></tr></thead>
+<tbody>
+<tr><td><code>model_name</code></td><td><code>Qwen/Qwen3-1.7B</code></td><td><strong>同时充当学生和自教师</strong>——同一份权重，两次前向，区别只在 prompt 里有没有演示。</td></tr>
+<tr><td><code>data.specs</code></td><td><code>spell_backward</code></td><td>Reasoning Gym 任务混合。<code>min_word_len</code>/<code>max_word_len</code> 控制难度，也就控制了「组内有没有正确样本」。</td></tr>
+<tr><td><code>num_rollouts</code></td><td>8</td><td>每题采几条。演示就是从这一组里选的，<strong>它直接决定 <code>skipped</code> 的高低</strong>。</td></tr>
+<tr><td><code>success_reward_threshold</code></td><td>1.0</td><td>得分达到多少才算「可以当演示」。默认要求完全正确。</td></tr>
+<tr><td><code>kl_top_k</code></td><td>20</td><td>蒸馏 KL 保留的 logits 数。实现会把剩余概率质量收进一个<strong>尾桶</strong>，使 top-$K$ 加尾桶构成合法的 $(K{+}1)$ 维分布。</td></tr>
+<tr><td><code>prompts_per_step</code></td><td>16</td><td>每个优化步累积多少个 prompt 的梯度。</td></tr>
+<tr><td><code>rollout_chunk</code></td><td>4（在 <code>config.py</code> 里，YAML 未写）</td><td>每次前向/反向处理几条 rollout。<strong>这是控制峰值显存的主要开关</strong>（第 3 节）。</td></tr>
+<tr><td><code>max_prompt_len</code> / <code>max_reprompt_len</code></td><td>512 / 1024</td><td>学生 prompt 与教师 reprompt 的长度上限。<strong>教师那条更长</strong>，因为要塞进完整的演示。</td></tr>
+<tr><td><code>lr</code> / <code>warmup_ratio</code></td><td>1e-6 / 0.0</td><td>恒定学习率、无 warmup。这个量级比 SFT 低得多，和 on-policy 蒸馏的稳定性经验一致。</td></tr>
+<tr><td><code>num_steps</code></td><td>200</td><td>总优化步数。注意<strong>每一步都包含一轮生成</strong>，墙钟时间主要花在这里。</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box tip">
+<span class="box-title">两条通道的 prompt 差在哪</span>
+学生看到的是<strong>题目</strong>；自教师看到的是<strong>题目 + 一条正确的兄弟解答</strong>（<code>rollout.py::build_teacher_prompt</code>）。但两者被要求预测的是<strong>同一条序列</strong>——也就是学生刚刚采样出来的那条。
+<br><br>
+所以蒸馏信号的含义是：「在你自己写出的这个位置上，<strong>如果你已经看过答案</strong>，你会怎么选下一个 token？」这就是 SDPO 里「特权上下文（privileged context）」的全部内容，也是它区别于普通自训练的地方。
+</div>
+</section>
+
+<section>
+<h2>2. 该盯的三个指标</h2>
+
+<p><code>train.py</code> 每个优化步记录一组指标，其中 <code>reward</code>、<code>loss</code>、<code>skipped</code> 是必须一起读的三个（另有 <code>grad_norm</code>、<code>lr</code>、<code>hours</code>）。<strong>单看任何一个都会得出错误结论</strong>，这是本节的全部要点。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>指标</th><th>是什么</th><th>健康的形态</th><th>不对劲时说明什么</th></tr></thead>
+<tbody>
+<tr>
+<td><code>reward</code></td>
+<td>本步所有 rollout 的平均环境得分</td>
+<td><strong>整体上行</strong>。这是学生能力真的在变强的唯一直接证据</td>
+<td>躺平不动 = 学生没在学。先去看 <code>skipped</code> 是不是太高，再去看 <code>loss</code></td>
+</tr>
+<tr>
+<td><code>loss</code></td>
+<td>掩码后的 top-$K$ reverse KL（学生 $\|$ 自教师）</td>
+<td>随着学生内化「演示条件下的分布」而<strong>下行</strong></td>
+<td>见下方专门讨论——<strong>它单独下降什么都不能证明</strong></td>
+</tr>
+<tr>
+<td><code>skipped</code></td>
+<td><code>polled - len(batches)</code>：轮询到的 prompt 里，整组 rollout 全错、没有演示可蒸的个数</td>
+<td>训练初期较高，随学生变强<strong>单调下降</strong></td>
+<td>一直很高 = 任务对当前模型太难。轮询打到 <code>prompts_per_step * 100</code> 会直接抛异常，属于「快速失败」而不是静默卡死</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<h3>为什么「loss 降但 reward 不动」是最危险的信号</h3>
+
+<p>这一条值得单独讲，因为它是本组作业最有教学价值的一个诊断。</p>
+
+<p>蒸馏损失衡量的是<strong>学生的下一 token 分布和自教师有多接近</strong>。而自教师和学生的差别，理论上应该是「见过正确演示 vs 没见过」——所以拉近这个距离，应该等价于「让学生在没有演示时也表现得像见过演示一样」，也就是变得更会解题。</p>
+
+<p><strong>但这个等价关系有一个隐含前提：教师和学生的分布差异，主要来自「解题能力」而不是别的东西。</strong>如果演示挑得不好，这个前提就崩了：</p>
+
+<ul>
+<li><strong>如果总是挑最短的那条正确回复当演示</strong>，教师分布相对学生的主要差异就变成了「更短」。学生会忠实地学会<strong>把答案写短</strong>，而不是学会解题。上游文档明确记录了这个失败模式：<em>在有多条正确回复时应当<strong>随机挑一条</strong>，挑最短的那条会让训练坍缩</em>。</li>
+<li><strong>如果演示是「反复回溯、最后蒙对」的那种</strong>（生成里出现多个 <code>&lt;answer&gt;</code> 块），学生学到的就是<strong>这种回溯行为本身</strong>。上游的建议是把这类样本过滤掉，更好的做法是直接把 <code>&lt;/answer&gt;</code> 设成停止序列，从源头上让 rollout 不可能产生多个答案块。</li>
+</ul>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+<strong>「loss 在降，说明蒸馏在起作用。」</strong>不对——loss 只说明<strong>学生在向教师靠拢</strong>，不说明<strong>靠拢的方向是能力</strong>。学生完全可以通过模仿教师的<em>风格</em>（长度、句式、标签用法）把 KL 压下去，而解题能力一点没变。
+<br><br>
+判据只有一个：<strong><code>reward</code> 有没有跟着动。</strong>如果 <code>loss</code> 稳步下行而 <code>reward</code> 长期平坦，不要去调学习率——<strong>去检查演示是怎么挑的</strong>，并把教师 prompt 和学生 rollout 的原文拉出来逐条对比。文本会告诉你答案，曲线不会。
+</div>
+
+<h3>三者之间的动力学</h3>
+
+<p>这套方法的核心动力学是一个<strong>正反馈回路</strong>：</p>
+
+<p style="text-align:center"><strong><code>skipped</code> 高 → 每步真正参与更新的 prompt 少 → 梯度噪声大 → <code>reward</code> 爬得慢 → <code>skipped</code> 继续高</strong></p>
+
+<p>这既是 SDPO 最容易卡死的地方，也解释了它的启动条件：<strong>模型必须「本来就偶尔能做对」，自举才能开始。</strong>一个完全不会做这道题的模型，在 SDPO 下会永远停在原地（并最终触发那个轮询上限的异常）——它没有任何可以蒸馏的正确示范。</p>
+
+<p>反过来，训练后期 <code>skipped</code> 会自然降到很低，因为学生大部分时候都能做对。此时 <code>reward</code> 的增长也会放缓——<strong>可蒸的「信息增量」变少了</strong>。这时候该做的是提高任务难度，而不是继续跑更多步。</p>
+</section>
+
+<section>
+<h2>3. 显存：为什么本机跑不动</h2>
+
+<p><code>homework/RESULTS.md</code> 给本组的记录是「<strong>教师与学生双模型驻留，同样受显存限制</strong>」。这个说法需要展开一下，因为它在<strong>一般的 on-policy 蒸馏</strong>和<strong>这份 SDPO 实现</strong>里含义不同——搞清楚这一点，你才知道该往哪里省显存。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>场景</th><th>教师是什么</th><th>显存代价</th></tr></thead>
+<tbody>
+<tr>
+<td>一般 OPD（第 12 章讲的形态）</td>
+<td>一个独立的、通常更大的冻结模型</td>
+<td><strong>真的要驻留两份权重</strong>，教师那份还往往更大</td>
+</tr>
+<tr>
+<td>本实现的 SDPO</td>
+<td>同一份权重，只是 prompt 里多了演示</td>
+<td>权重只有一份，但<strong>每步要跑两条完整前向</strong>（学生一次带梯度、教师一次 <code>no_grad</code>），且两次都要物化稠密 logits</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<p>所以这份实现真正的显存大头不是权重，而是 <strong>logits</strong>。<code>loss.py</code> 的注释说得很直白：学生的 logits <code>[R, A, V]</code> 及其梯度是主要开销——$R$ 是本组 rollout 数、$A$ 是 completion token 数、$V$ 是词表大小。词表动辄十几万，这个张量非常大。</p>
+
+<p>实现用了两个技巧来压它：</p>
+
+<ul>
+<li><strong><code>logits_to_keep = A + 1</code></strong>：只把 completion 那一段过 LM head，prompt 段的 logits 根本不算。教师的 reprompt 很长（要塞演示），这一招省下的量相当可观。</li>
+<li><strong><code>rollout_chunk</code> 分块反传</strong>：把 $R$ 条 rollout 切成小块，每块前向-反向完就释放，<strong>把峰值显存压到「一块」而不是「一组」</strong>。因为损失是「对 rollout 求和再除以全局 token 数」，分块梯度累加起来恰好等于整组梯度——数学上完全等价。</li>
+</ul>
+
+<div class="box tip">
+<span class="box-title">显存不够时按这个顺序调</span>
+<strong>1)</strong> 调小 <code>rollout_chunk</code>（4 → 2 → 1）——这是<strong>零代价</strong>的，只换速度不换算法语义；
+<strong>2)</strong> 调小 <code>max_new_tokens</code> 和 <code>max_reprompt_len</code>（直接减小 $A$）；
+<strong>3)</strong> 调小 <code>kl_top_k</code>——注意这会改变监督信号的质量（第 4 节）；
+<strong>4)</strong> 换更小的基座；
+<strong>5)</strong> 最后才动 <code>num_rollouts</code>——<strong>它是学习信号的来源，砍它等于砍掉演示的供给</strong>，<code>skipped</code> 会立刻恶化。
+</div>
+
+<p>另外一笔账：<strong>时间</strong>。上游 README 记录的参考运行是在一张 24 GB 消费级显卡上跑了不到 20 小时（这是上游的记录，不是本机的实测）。本组作业不要求跑完，跑到三条曲线的形态清楚可辨即可。</p>
+
+<p>最后，本机还踩过一个和显存无关但同样致命的环境坑：上游为 x86_64 Linux 钉的是 cu126 轮子，其 <code>get_arch_list()</code> 不含 <code>sm_120</code>，而 RTX 5080 是 Blackwell。症状是 <code>torch.cuda.is_available()</code> 返回 True，但一启动 kernel 就报 <code>no kernel image is available for execution on the device</code>。修复方式见 <code>homework/RESULTS.md</code>。</p>
+</section>
+
+<section>
+<h2>4. 自选消融</h2>
+
+<p>复制 <code>distillation/configs/sdpo.yaml</code>，固定任务，只扫下面三个旋钮。它们分别对应本方法的三个关键维度：<strong>演示的供给、监督的密度、更新的稳定性</strong>。</p>
+
+<h3>消融一：<code>num_rollouts</code>（演示的供给）</h3>
+
+<p>默认 8，可以试 4 / 8 / 16。每个 prompt 采得越多，「组内至少有一条正确」的概率越高，<strong><code>skipped</code> 直接下降</strong>。这是缓解第 2 节那个正反馈回路最直接的杠杆。</p>
+
+<p>代价是每步生成量线性增加。所以这个消融真正要回答的是一个<strong>预算分配</strong>问题：同样的生成算力，是该<strong>多采几条</strong>（降低 <code>skipped</code>、每步更有效）还是<strong>多做几步</strong>（更新次数更多）？观察 <code>reward</code> 随<strong>累计生成量</strong>（而不是随步数）的曲线，才是公平的比较。</p>
+
+<h3>消融二：<code>kl_top_k</code>（监督的密度）</h3>
+
+<p>默认 20，可以试 5 / 20 / 50。它决定 reverse KL 匹配教师分布的宽度。</p>
+
+<ul>
+<li><strong>调高</strong>：监督更完整，学生看到教师分布更细的形状；代价是显存和算力。</li>
+<li><strong>调得太低</strong>：尾桶承担的概率质量过多，梯度信息变粗——极端情况下学生只能学到「排名第一的 token 是什么」，<strong>软标签的大部分价值就损失了</strong>，退化成接近硬标签的模仿。</li>
+</ul>
+
+<p>这个消融的意义在于把「为什么蒸馏比 SFT 信息量大」这件事量化：$K=1$ 时几乎就是在做 SFT，$K$ 越大越接近完整的分布匹配。<strong>找出收益开始饱和的那个 $K$</strong>，就是这份任务上「软标签到底有多少信息」的答案。</p>
+
+<h3>消融三：<code>prompts_per_step</code>（更新的稳定性）</h3>
+
+<p>默认 16。调高梯度更稳但每步更慢，调低则更新更频繁但噪声更大。</p>
+
+<div class="box warn">
+<span class="box-title">一个看似矛盾的经验</span>
+上游针对<strong>更难的任务</strong>给出的稳定性经验正好相反：<strong>把 mini batch 拆小</strong>（每轮做 16 次优化步而不是 1 次）被列为「最大的杠杆」。
+<br><br>
+两者并不矛盾——<strong>调大 <code>prompts_per_step</code> 是在降方差，拆小 mini batch 是在提高更新频率</strong>。哪个更重要取决于你离「奖励曲线能不能起来」有多远：曲线还没起来时，更新频率更值钱；曲线已经在爬、但抖得厉害时，降方差更值钱。
+</div>
+
+<h3>还值得一试的两个</h3>
+
+<ul>
+<li><strong>降低 <code>success_reward_threshold</code></strong>（从 1.0 降到某个部分分阈值）。这会让更多 rollout 有资格当演示，<code>skipped</code> 下降；但演示的质量也跟着下降。观察 <code>reward</code> 的最终水平是不是也跟着降——这是一个非常干净的<strong>「演示质量 vs 演示数量」</strong>权衡实验。</li>
+<li><strong>改演示的挑选规则</strong>。默认是从正确的兄弟里选一条；试着改成「总是选最短的那条」，然后观察 <code>loss</code> 和 <code>reward</code> 的背离。这是第 2 节那个「学风格不学能力」失败模式的<strong>主动复现</strong>——亲手把它做出来一次，以后在别的项目里就能一眼认出。</li>
+</ul>
+
+<p>做任何一组消融时，都请把循环里打印的<strong>教师 / 学生 rollout 样本</strong>一起存下来。这套方法的很多问题（演示太短、反复回溯、格式漂移）在曲线上是看不出来的，只有文本会说话。</p>
+</section>
+
+<section>
+<h2>本组小结</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>问题</th><th>答案</th></tr></thead>
+<tbody>
+<tr><td>三个核心指标？</td><td><code>reward</code>（真信号）、<code>loss</code>（蒸馏是否在收敛）、<code>skipped</code>（有没有演示可学）。<strong>必须一起读。</strong></td></tr>
+<tr><td>最危险的信号？</td><td><strong><code>loss</code> 降但 <code>reward</code> 不动</strong>——学生在拟合教师的<em>风格</em>而非<em>能力</em>。去查演示挑选逻辑。</td></tr>
+<tr><td>最容易卡死的地方？</td><td><code>skipped</code> 高 → 有效 prompt 少 → 梯度噪声大 → <code>reward</code> 爬得慢 → <code>skipped</code> 继续高。<strong>正反馈回路。</strong></td></tr>
+<tr><td>缓解回路最直接的杠杆？</td><td>调大 <code>num_rollouts</code>（组内至少一条对的概率上升），或降低任务难度。</td></tr>
+<tr><td>本机为什么没跑？</td><td>教师与学生两条通道的前向 + 稠密 logits 的显存开销，超出约 6.9 GiB 预算。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>交付物清单</h3>
+
+<ul>
+<li>你实际使用的配置（若换了基座或改了任务难度，写清改动与理由）。</li>
+<li>完整日志 + 逐步指标 JSONL，三条曲线：<code>reward</code>、<code>loss</code>、<code>skipped</code>。</li>
+<li><strong>训练早期与后期各若干组「教师 prompt / 学生 rollout」原文对照</strong>——这比曲线更能说明学生到底在学什么。</li>
+<li>一段说明：<code>skipped</code> 是否随训练下降？如果没有，你判断卡在哪一环？</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="../hw5-rs/"><span class="dir">← 上一页</span>HW5 · 拒绝采样</a>
+  <a class="nxt" href="../index.html"><span class="dir">下一页 →</span>配套作业 · 总览</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

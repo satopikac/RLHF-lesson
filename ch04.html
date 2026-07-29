@@ -1,0 +1,1104 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 04 章 · 指令微调 — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; Nathan Lambert</div>
+  <div class="eyebrow">CHAPTER 04</div>
+  <h1>指令微调</h1>
+  <p class="subtitle">把一个只会「续写文本」的预训练模型，改造成一个会「回答问题并且知道什么时候闭嘴」的助手。</p>
+  <div class="meta">
+    <span>原章节：04-instruction-tuning.md</span>
+    <span>对应讲座：lec2（第 4、5、9 章）</span>
+    <span><a href="https://rlhfbook.com/c/04-instruction-tuning.html">英文原文</a></span>
+  </div>
+</header>
+
+<section>
+<h2>0. 本章导读</h2>
+
+<p>把一个刚跑完预训练的模型拉出来，喂给它「法国的首都是哪里？」，它极有可能回你一句「德国的首都是哪里？意大利的首都是哪里？……」然后一路续写到上下文窗口耗尽。这不是模型「不知道」答案——它对巴黎的知识早就在参数里了——而是它<strong>不知道自己该扮演谁</strong>。预训练目标只教会了它一件事：给定前缀，续写最可能的下文。而互联网上「法国的首都是哪里？」这句话后面，跟着的往往是另一道题，而不是答案。</p>
+
+<p>指令微调（Instruction Fine-Tuning, IFT），在实践中也几乎总是被叫作监督微调（Supervised Fine-Tuning, SFT），就是修复这个错配的那一步。它的技术含量看上去低得可疑：损失函数和预训练<strong>完全一样</strong>（自回归交叉熵），优化器一样，模型结构一样。变的只有两件事——<strong>数据长什么样</strong>，以及<strong>损失在哪些 token 上算</strong>。但正是这两件事决定了后训练全流程能不能跑起来：偏好数据要在这个格式上采样、奖励模型要在这个格式上打分、RL 的 rollout 要在这个格式上生成。格式定错了，后面每一步都跟着错。</p>
+
+<p>所以本章的重心不是「SFT 是监督学习」这句废话，而是那些让 SFT 真正跑通或者悄悄跑坏的实现细节：</p>
+
+<ul>
+<li><strong>chat template</strong>——把 <code>[{"role": ..., "content": ...}]</code> 这样一个模型无关的对话对象，渲染成模型真正看到的那串扁平 token；以及这个渲染过程里埋着的特殊 token、EOS、多轮拼接的坑。</li>
+<li><strong>loss masking</strong>——为什么只在 assistant 的 token 上算 loss，prompt 上算了会怎样，多轮对话该 mask 到什么程度。</li>
+<li><strong>base → assistant 的相变</strong>——训练前几百步里到底发生了什么，为什么 loss 曲线会先陡降后拖平。</li>
+<li><strong>数据的配比与质量</strong>——1 万条人写数据 vs 100 万条合成数据，作者本人在 Tülu / OLMo 上的取舍。</li>
+<li><strong>超参数的实际取值范围</strong>——学习率、batch size、epoch 数，以及为什么它们和预训练差一到两个数量级。</li>
+</ul>
+
+<p>本章在全书中的位置很清楚：它是<a href="ch03.html">第 3 章</a>那张后训练全景图里的第一格。<a href="ch05.html">第 5 章</a>的奖励模型要用 SFT 模型来生成待比较的回复，<a href="ch09.html">第 9 章</a>的拒绝采样直接复用 SFT 的损失函数，第 6 章的策略梯度把 SFT 模型当作初始策略 $\pi_{\text{init}}$ 和参考策略 $\pi_{\text{ref}}$。没有一个能用的 SFT 模型，后面全都是空中楼阁。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<ul>
+<li>SFT 的损失函数与预训练<strong>完全相同</strong>，区别只在数据格式（chat template）和 label 掩码（prompt masking）。理解这两点就理解了 SFT 的 90%。</li>
+<li>chat template 的本质是一个存在 tokenizer 配置里的 Jinja 字符串，把角色化的消息列表压平成 token 序列。<strong>训练用的模板和推理用的模板必须逐字节一致</strong>，这是最高频的线上事故来源。</li>
+<li>只在 assistant token 上算 loss：模型要学的是<em>怎么答</em>，不是<em>怎么问</em>。prompt 部分的 label 置为 <code>-100</code>。</li>
+<li>数据质量 &gt; 数据数量。约 100 万条 prompt 足以训出一个适合做后续 RLHF 的模型，再往上收益迅速衰减；窄域对齐任务 1 万条高质量样本就能出效果。</li>
+<li>典型超参：学习率比预训练低 1–2 个数量级（$1\times10^{-5}$ 到 $8\times10^{-5}$），global batch 约 256 条 prompt，2–3 个 epoch，10% 步数 warmup 后线性衰减。</li>
+<li>Lambert 的判断：<strong>任何后训练项目都应该先看看纯 IFT 能走多远</strong>。它不酷、不发论文，但大量有实际影响力的专用模型只做了 IFT。</li>
+</ul>
+</div>
+</section>
+
+<section>
+<h2>1. 从续写机到助手：IFT 要解决什么</h2>
+
+<h3>base 模型的默认行为是「模式延续」</h3>
+
+<p>预训练模型的训练目标是最大化语料上的对数似然：</p>
+
+$$
+\mathcal{L}_{\text{pretrain}}(\theta) = -\E_{x\sim\mathcal{D}}\left[\sum_{t=1}^{T} \log \pi_\theta(x_t \mid x_{&lt;t})\right]
+$$
+
+<p>这里 $x$ 是一段从网络语料里切出来的文本，$x_t$ 是第 $t$ 个 token，$\pi_\theta(\cdot\mid x_{&lt;t})$ 是在词表 $V$ 上的分布（一个长度 $|V|$ 的概率向量，通常 $|V|$ 在 $5\times10^4$ 到 $2\times10^5$ 量级）。注意这个目标里<strong>没有任何「角色」的概念</strong>：模型只知道「前面是这些 token，后面最可能是什么 token」。</p>
+
+<p>于是给它 <code>&lt;bos&gt; The capital of the United States is</code>，它会续写 <code>Washington, D.C.</code>——因为这是语料里最常见的续写。但给它「What is the capital of France?」，它续写什么就取决于训练语料里问句后面通常跟什么了。在爬下来的网页里，一个问句后面跟着的常常是<strong>另一个问句</strong>（习题册、FAQ 列表、测验页面），所以模型会输出「What is the capital of Germany? What is the capital of Italy?…」。它在做的事情，从它自己的目标函数看，完全正确。</p>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+IFT 改变的<strong>不是知识，而是先验</strong>。模型早就知道巴黎是法国首都；SFT 只是把「看到一个问句时，应该进入回答模式而不是列举模式」这个先验装进去。这也解释了为什么 SFT 只需要几千到几百万条数据，而预训练需要几万亿 token——你不是在教新东西，你是在<strong>选一个已有的行为模式</strong>。这个视角在后面讲 RLHF 的 KL 正则时还会回来：整个后训练都在预训练模型的能力空间里做很局部的重定向。
+</div>
+
+<h3>两条研究线的汇合</h3>
+
+<p>指令微调不是某一篇论文突然发明的，是两条独立的线撞在一起的结果。</p>
+
+<p><strong>第一条线：把所有 NLP 任务统一成「文本进、文本出」。</strong>在 2020 年前后，NLP 的标准做法还是给每个任务配一个专用的分类头 / 抽取头，微调一个 BERT 出来。<a href="https://arxiv.org/abs/1910.10683">T5（Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer, 2020）</a>把翻译、摘要、分类、问答全部改写成序列到序列的形式——输入是一段带任务前缀的文本，输出也是文本。这一步的意义在于：一旦所有任务共享同一种接口，你就可以<strong>把几十上百个数据集直接混在一起训一个模型</strong>。沿着这条线，<a href="https://arxiv.org/abs/2109.01652">FLAN（Finetuned Language Models Are Zero-Shot Learners）</a>、<a href="https://arxiv.org/abs/2110.08207">T0（Multitask Prompted Training Enables Zero-Shot Task Generalization）</a>、<a href="https://arxiv.org/abs/2104.08773">Natural Instructions（Cross-Task Generalization via Natural Language Crowdsourcing Instructions）</a>相继把「任务前缀」升级成了<strong>自然语言写的指令</strong>，并且发现：在足够多样的指令上训练后，模型在<strong>没见过的任务</strong>上也能零样本工作。</p>
+
+<p><strong>第二条线：规模化 + 上下文学习。</strong><a href="https://arxiv.org/abs/2005.14165">GPT-3（Language Models are Few-Shot Learners, 2020）</a>展示了另一条路——不改参数，只在 prompt 里塞几个示例（in-context learning），一个模型就能干很多任务。但这条路的可靠性有明显天花板：效果对示例的选择、顺序、格式极其敏感。</p>
+
+<p>两条线合流的结论是：<strong>单模型多任务的泛化确实存在，但显式地在「指令-回复」样本上训练一遍，会让这种泛化可靠得多</strong>。ChatGPT 发布之后，这套配方被开源社区迅速复现——Alpaca、OpenAssistant、Tülu 等工作把 SFT 从「大厂内部工序」变成了一个笔记本上就能跑的开源流程。</p>
+
+<figure>
+<img src="images/rlhf-basic.png" alt="RLHF 基本流程：Base Model → SFT Model → Reward Model → Aligned Model">
+<figcaption>这张图值得注意的是数量级标注：把 base 模型变成 SFT 模型只用了约 1 万条人写指令，而训练奖励模型用了约 10 万条人类偏好。SFT 是整条流水线上<strong>数据成本最低、效果增益最陡</strong>的一步——也是唯一一步「不做就什么都做不了」的。图中 SFT Model 出现了两次：它既是偏好数据的采样源，也是 PPO 优化的起点。</figcaption>
+</figure>
+
+<h3>为什么这一章值得单独讲</h3>
+
+<p>纯从算法看，SFT 没什么可讲的——它就是监督学习，交叉熵，反向传播。作者在原文里也直说了：指令微调在别处已经被讲烂了，本章只聚焦「对 RLHF 从业者最要紧的实践细节：训练数据是怎么组织和格式化的」。</p>
+
+<p>这个取舍是对的，原因在于<strong>格式是有传染性的</strong>。你在 SFT 阶段选定的 chat template，会成为后面所有阶段的通用语：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>后续阶段</th><th>如何依赖 SFT 阶段定下的格式</th></tr></thead>
+<tbody>
+<tr><td>偏好数据采集</td><td>标注员看到的两个回复，必须由 SFT 模型在同一模板下采样得到，否则偏好信号里混进了格式差异</td></tr>
+<tr><td>奖励模型训练</td><td>RM 输入的是渲染后的完整对话文本；模板变了，RM 的打分分布就漂了</td></tr>
+<tr><td>DPO / 直接对齐</td><td>需要计算 $\pi_\theta$ 与 $\pi_{\text{ref}}$ 在同一序列上的 logprob，两者必须共享 tokenization</td></tr>
+<tr><td>在线 RL（PPO/GRPO）</td><td>rollout 用推理引擎（vLLM/SGLang）生成，训练用 HF transformers 打分——两边的模板渲染必须逐字节一致，否则 logprob 对不上，重要性采样比值失控</td></tr>
+<tr><td>评测</td><td>几乎所有 chat 类评测都用 <code>apply_chat_template</code> 构造输入</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+指令微调「因为不炫技而常被轻视」，但它极其强大：大量有实际影响力的专用模型<strong>只做了 IFT</strong>，从没进过 RLHF 环节。窄域内 1 万条高质量样本就能出效果，同时它也能被推到百万级 prompt 仍有增益（如 OpenThoughts3）。所以他的建议非常直白——<strong>任何后训练项目都应该从「看看纯 IFT 能走多远」开始</strong>，而不是一上来就搭 PPO。这条经验在实践中的价值极高：SFT 的调试成本是 RL 的十分之一，如果 SFT 就能达到目标，后面所有的复杂度都可以省掉。
+</div>
+</section>
+
+<section>
+<h2>2. Chat template：模型眼里的对话长什么样</h2>
+
+<h3>两层表示：对话对象 vs 渲染文本</h3>
+
+<p>后训练数据在磁盘上几乎总是以<strong>模型无关</strong>的形式存储——一个消息列表：</p>
+
+<pre><code>messages = [
+    {"role": "system",    "content": "You are a friendly chatbot who always responds in the style of a pirate"},
+    {"role": "user",      "content": "How many helicopters can a human eat in one sitting?"},
+    {"role": "assistant", "content": "Arrr, none, matey!"},
+]</code></pre>
+
+<p>这种表示的好处是可以在不同模型之间搬运。但模型本身<strong>看不见字典和列表</strong>，它只吃一维的 token 序列。把前者变成后者的那个函数，就是 <strong>chat template（对话模板）</strong>。在开源生态里，它是一段 Jinja 代码，存在 tokenizer 的配置文件里（<code>tokenizer_config.json</code> 的 <code>chat_template</code> 字段，或者独立的 <code>chat_template.jinja</code>），通过 <code>tokenizer.apply_chat_template(messages)</code> 调用。</p>
+
+<p>三个标准角色：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>角色</th><th>内容</th><th>关键约定</th></tr></thead>
+<tbody>
+<tr><td><code>system</code></td><td>系统提示（system prompt）：人格设定、约束、当前日期时间、行为补丁</td><td>只允许出现在对话最开头，且通常对最终用户不可见</td></tr>
+<tr><td><code>user</code></td><td>使用者的输入</td><td>训练时被 mask，不计入 loss</td></tr>
+<tr><td><code>assistant</code></td><td>模型自己的回复</td><td><strong>唯一计入 loss 的部分</strong></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>现代模型在这三个之外还会加：<code>tool</code> / <code>function</code>（工具返回值）、思维链通道（reasoning / analysis）、以及各种引用与结构化输出标记。但骨架不变。</p>
+
+<h3>拆解一个模板</h3>
+
+<p>下面是书里给的 ChatML 风格模板，逐块看它在干什么：</p>
+
+<pre><code>{% if messages[0]['role'] == 'system' %}
+    {# 首条是 system：把它当成特殊的第 0 轮，用 offset 把后面的
+       user/assistant 交替校验对齐 #}
+    {% set offset = 1 %}
+{% else %}
+    {% set offset = 0 %}
+{% endif %}
+
+{# 发射 BOS（各家模型不同） #}
+{{ bos_token }}
+
+{% for message in messages %}
+    {# 强制角色交替：(system), user, assistant, user, assistant, ...
+       布尔比较「这条是不是 user」与「按下标算这一位该不该是 user」 #}
+    {% if (message['role'] == 'user') != (loop.index0 % 2 == offset) %}
+        {{ raise_exception('Conversation roles must alternate user/assistant/...') }}
+    {% endif %}
+
+    {# 每条消息包一层特殊 token：
+       &lt;|im_start|&gt;角色\n  +  内容(去首尾空白)  +  &lt;|im_end|&gt;\n #}
+    {{ '&lt;|im_start|&gt;' + message['role'] + '\n' + message['content'] | trim + '&lt;|im_end|&gt;\n' }}
+{% endfor %}
+
+{# 推理时追加一个空的 assistant 头，提示模型「从这里开始生成」 #}
+{% if add_generation_prompt %}
+    {{ '&lt;|im_start|&gt;assistant\n' }}
+{% endif %}</code></pre>
+
+<p>三个设计点值得单独指出：</p>
+
+<p><strong>（1）角色交替校验。</strong>模板会主动抛异常拒绝 <code>user, user, assistant</code> 这种序列。这不是洁癖：模型在训练时从没见过连续两条 user，推理时喂给它会落到分布外。数据清洗阶段合并连续同角色消息，是常规操作。</p>
+
+<p><strong>（2）<code>add_generation_prompt</code> 这个开关。</strong>它是整个模板里最容易被搞错的参数，而且它区分了两种完全不同的用法：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>场景</th><th><code>add_generation_prompt</code></th><th>渲染结果结尾</th></tr></thead>
+<tbody>
+<tr><td>推理（要模型生成）</td><td><code>True</code></td><td>…<code>&lt;|im_start|&gt;assistant\n</code>（悬空，等模型接）</td></tr>
+<tr><td>训练（完整对话已知）</td><td><code>False</code></td><td>…<code>&lt;|im_end|&gt;\n</code>（闭合）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>后面构造 loss mask 时，我们恰恰要<strong>同时用到这两种渲染</strong>——一次 <code>True</code> 拿到 prompt 长度，一次 <code>False</code> 拿到完整序列，两者相减就是要计 loss 的区间。</p>
+
+<p><strong>（3）<code>| trim</code> 这个不起眼的过滤器。</strong>它会剥掉 content 的首尾空白。看起来无害，但它意味着<strong>渲染不是可逆的</strong>：如果你的数据里 assistant 回复以换行开头，训练时被 trim 掉了，模型就永远学不到「以换行开头」这个行为。更麻烦的是，这类差异会在训练/推理链路的不同实现之间产生几个 token 的偏移。</p>
+
+<h3>渲染出来的样子</h3>
+
+<p>用上面的模板 + <code>add_generation_prompt=True</code> 渲染，模型实际收到的是这样一串扁平文本（再由 tokenizer 转成 id）：</p>
+
+<pre><code>&lt;|im_start|&gt;system
+You are a friendly chatbot who always responds in the style of a pirate&lt;|im_end|&gt;
+&lt;|im_start|&gt;user
+How many helicopters can a human eat in one sitting?&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+</code></pre>
+
+<p>注意最后两个 token 是 <code>&lt;|im_start|&gt;assistant</code>——这就是模型知道「轮到我说话了」的全部机制。它会一直生成，直到吐出 <code>&lt;|im_end|&gt;</code>，推理框架看到这个 token 就停止解码，把中间的内容切出来当作回复返回。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+「模型知道什么时候停下来」不是什么高级能力，它就是<strong>学会了在回复结束的位置给 EOS token 分配高概率</strong>。SFT 训练数据里每一条 assistant 回复末尾都跟着结束 token，所以模型学到了这个条件分布。base 模型没学过，所以它不会停——这正是动手实验里最直观的观测点。
+</div>
+
+<h3>多轮：朴素地往下拼</h3>
+
+<pre><code>&lt;|im_start|&gt;system
+You are a friendly chatbot who always responds in the style of a pirate&lt;|im_end|&gt;
+&lt;|im_start|&gt;user
+How many helicopters can a human eat in one sitting?&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+Oh just 6.&lt;|im_end|&gt;
+&lt;|im_start|&gt;user
+Are you sure about that?&lt;|im_end|&gt;
+&lt;|im_start|&gt;assistant
+</code></pre>
+
+<p>整段历史被压进<strong>同一条</strong> token 序列，模型通过 attention 看到全部上文。这里没有任何「记忆机制」或「状态」——所谓多轮对话，在模型侧就是一次比一次更长的单次前向。这也解释了为什么长对话会线性变贵，以及为什么 KV cache 是推理侧的核心优化。</p>
+
+<h3>各家模板对照</h3>
+
+<p>上面的 ChatML 源自 OpenAI 早期的 Chat Markup Language。现在 OpenAI 等厂商用的是<strong>分层指令体系</strong>：用户能配 system message，但在它之上还有更高优先级、可能不向用户暴露的指令（见 <a href="https://arxiv.org/abs/2404.13208">The Instruction Hierarchy, 2024</a>）。开源侧模板则五花八门，但结构同构：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>模型族</th><th>轮次标记</th><th>结束 token</th><th>备注</th></tr></thead>
+<tbody>
+<tr><td>ChatML / Qwen</td><td><code>&lt;|im_start|&gt;role\n</code></td><td><code>&lt;|im_end|&gt;</code></td><td>目前事实上的通用格式</td></tr>
+<tr><td>Zephyr</td><td><code>&lt;|system|&gt;</code> / <code>&lt;|user|&gt;</code> / <code>&lt;|assistant|&gt;</code></td><td><code>&lt;/s&gt;</code></td><td>复用 Llama 系的 <code>&lt;/s&gt;</code></td></tr>
+<tr><td>Tülu / OLMo-2</td><td><code>&lt;|user|&gt;</code> / <code>&lt;|assistant|&gt;</code></td><td><code>&lt;|endoftext|&gt;</code></td><td>BOS/EOS/UNK 共用一个 token，见下节</td></tr>
+<tr><td>Llama-3</td><td><code>&lt;|start_header_id|&gt;role&lt;|end_header_id|&gt;</code></td><td><code>&lt;|eot_id|&gt;</code></td><td>BOS 是独立的 <code>&lt;|begin_of_text|&gt;</code></td></tr>
+<tr><td>gpt-oss（Harmony）</td><td><code>&lt;|start|&gt;assistant&lt;|channel|&gt;…&lt;|message|&gt;</code></td><td><code>&lt;|return|&gt;</code> / <code>&lt;|call|&gt;</code></td><td>不用 Jinja，Rust 渲染器 + 通道概念</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>最后一行值得展开。OpenAI 在开源 gpt-oss 时一并放出了 <strong>Harmony</strong> 格式，把回复拆成三条通道：<code>analysis</code>（内部推理，不给用户看）、<code>commentary</code>（工具调用）、<code>final</code>（面向用户的答复）：</p>
+
+<pre><code>&lt;|start|&gt;assistant&lt;|channel|&gt;analysis&lt;|message|&gt;I need to check the weather...&lt;|end|&gt;
+&lt;|start|&gt;assistant&lt;|channel|&gt;commentary to=functions.get_weather
+&lt;|constrain|&gt;json&lt;|message|&gt;{"location":"SF"}&lt;|call|&gt;
+&lt;|start|&gt;assistant&lt;|channel|&gt;final&lt;|message|&gt;It's 65°F and sunny in SF.&lt;|return|&gt;</code></pre>
+
+<p>动机很实际：Jinja 处理工具调用非常吃力（JSON 转义、边界歧义、嵌套结构），推理模型 + 工具调用让模板复杂度爆炸。Harmony 把复杂度从「一个模板字符串」搬进「一个专门的库」，并用 <code>render_conversation_for_completion</code> / <code>render_conversation_for_training</code> 两个函数替代了 <code>add_generation_prompt</code> 这个布尔开关——这个 API 设计恰好承认了上文说的那件事：训练渲染和推理渲染本来就是两回事。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+关于 Jinja 模板，作者在讲座里的原话只有一个词：「oof.」然后列了三条罪状——不可读、与 tokenizer 稍有不匹配就能悄悄搞坏训练、并且随着推理模型和工具调用越来越复杂。这不是抱怨，是预警：<strong>chat template 是后训练流水线里 bug 密度最高、而单元测试覆盖率最低的一段代码</strong>。真到线上出问题时，先去 diff 模板渲染结果，往往比 debug 训练循环更快找到原因。
+</div>
+</section>
+
+<section>
+<h2>3. 特殊 token、EOS 与模板的五个坑</h2>
+
+<p>这一节是纯工程内容，但踩过的人都知道它值多少调试时间。所有坑的根源只有一句话：<strong>模板操作的是字符串，模型消费的是 token id，两者之间的映射不是一一对应的。</strong></p>
+
+<h3>坑一：角色标记未必是特殊 token</h3>
+
+<p>看到 <code>&lt;|user|&gt;</code> 这样的写法，很自然会以为它是词表里一个独立的 token。但这取决于模型族。参考实现用的 OLMo-2 就是反例——它的词表里<strong>只有两个特殊 token</strong>：<code>&lt;|endoftext|&gt;</code>（id 100257）和 <code>&lt;|pad|&gt;</code>。<code>&lt;|user|&gt;</code> / <code>&lt;|assistant|&gt;</code> / <code>&lt;|system|&gt;</code> 全都是<strong>普通 BPE 片段</strong>，被切成 <code>&lt;</code>、<code>|</code>、<code>user</code>、<code>|</code>、<code>&gt;</code> 这样五六个 token。</p>
+
+<p>这有两个直接后果。第一，base 模型（SFT 之前）把它们当作普通文本，于是会生成出 <code>&lt;|admin|&gt;</code>、<code>&lt;|assistant|&gt;&gt;</code> 这类似是而非的东西——因为它只是在续写一个「尖括号竖线开头」的模式。第二，<strong>你没法靠 stop token 来切分角色</strong>，必须靠字符串匹配，而字符串匹配对空白极其敏感。</p>
+
+<p>相比之下 Llama-3 和 Qwen 把角色标记做成了真正的特殊 token（<code>&lt;|start_header_id|&gt;</code>、<code>&lt;|im_start|&gt;</code>），代价是词表要预留位置，好处是切分鲁棒、且这些 token 的 embedding 是可训练的专用向量。两种做法都在用，写数据处理代码前先 <code>print(tokenizer.special_tokens_map)</code> 确认一遍。</p>
+
+<h3>坑二：BOS 和 EOS 可能是同一个 token</h3>
+
+<p>OLMo-2 把 <code>&lt;|endoftext|&gt;</code> 同时用作 BOS、EOS 和 UNK。于是一条渲染完的对话长这样：</p>
+
+<pre><code>&lt;|endoftext|&gt;&lt;|user|&gt;\nhi\n&lt;|assistant|&gt;\nhello&lt;|endoftext|&gt;
+^^^^^^^^^^^^                                  ^^^^^^^^^^^^
+  BOS（对话开始）                              EOS（assistant 轮结束）</code></pre>
+
+<p>同一个 token id 在序列首尾承担了完全相反的语义。模型靠上下文消歧：开头、后面跟着 <code>&lt;|user|&gt;</code>，是「开始」；在 assistant 内容之后，是「停止」。这在训练里是能学会的，但它会让你的调试输出很迷惑——第一次看到生成结果开头也有 <code>&lt;|endoftext|&gt;</code> 时不要以为是 bug。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+「BOS 反正是 tokenizer 自动加的，不用管。」——错。<code>apply_chat_template</code> 里的 <code>{{ bos_token }}</code> 会加一次 BOS，而如果你随后又把渲染结果丢进 <code>tokenizer(text)</code>，很多 tokenizer 默认 <code>add_special_tokens=True</code> 会<strong>再加一次</strong>。结果就是序列开头出现两个 BOS。这个错误不会报错、不会崩溃，只会让模型的表现莫名其妙地差一点。安全做法：要么用 <code>apply_chat_template(..., tokenize=True)</code> 一步到位（参考实现的做法），要么在二次编码时显式传 <code>add_special_tokens=False</code>。
+</div>
+
+<h3>坑三：pad token 缺失</h3>
+
+<p>base 模型的 tokenizer 常常没有 <code>pad_token</code>——预训练用的是定长打包，压根不需要 padding。而 SFT 一定要 padding（每条样本长度不同）。常见的应急做法是 <code>tokenizer.pad_token = tokenizer.eos_token</code>，参考实现里就是这么写的：</p>
+
+<pre><code># _src/code/instruction_tuning/utils.py — load_model()
+if tokenizer.pad_token is None:
+    tokenizer.pad_token = tokenizer.eos_token</code></pre>
+
+<p>这样做是安全的，<strong>但前提是你把 padding 位置的 label 设成 <code>-100</code>，并且 attention_mask 置 0</strong>。否则模型会在一堆填充位上被训练去预测 EOS，学出「无脑早停」的病态行为。参考实现两件事都做了——它在 collate 时同时填 <code>pad_token_id</code>（进 input_ids）、<code>0</code>（进 attention_mask）和 <code>-100</code>（进 labels）。</p>
+
+<h3>坑四：base 模型根本没有模板</h3>
+
+<p>纯 base 模型的 tokenizer 通常 <code>chat_template is None</code>。你得从某处「借」一个。参考实现的做法是从官方 SFT 版本的 tokenizer 上把模板搬过来：</p>
+
+<pre><code># _src/code/instruction_tuning/utils.py — load_model()
+# base tokenizer 没有 chat_template，从 allenai/OLMo-2-0425-1B-SFT 借一个
+if tokenizer.chat_template is None and cfg.chat_template_source:
+    donor = AutoTokenizer.from_pretrained(cfg.chat_template_source)
+    if donor.chat_template is None:
+        raise ValueError(f"{cfg.chat_template_source} has no chat_template.")
+    tokenizer.chat_template = donor.chat_template</code></pre>
+
+<p>这个「借模板」的动作看着 hack，实际上是有意义的设计选择：它保证你训出来的模型和官方 SFT 模型说同一种格式，因而可以直接复用官方的评测脚本、推理配置和后续对齐数据。自己发明一套模板当然也行，但你就得自己维护整条链路的一致性。</p>
+
+<h3>坑五：训练渲染 ≠ 推理渲染</h3>
+
+<p>这是最贵的一个坑，因为它在训练日志上完全看不出来——loss 曲线漂亮，评测分数莫名偏低。典型成因：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>不一致来源</th><th>症状</th><th>排查方法</th></tr></thead>
+<tbody>
+<tr><td>训练时忘了 <code>add_generation_prompt=False</code></td><td>序列里多一段悬空的 assistant 头</td><td>把一条训练样本 decode 出来肉眼看</td></tr>
+<tr><td>推理框架（vLLM/SGLang）用了自己内置的模板</td><td>与 HF 渲染差几个空白 token</td><td>两边都 <code>tokenize=False</code> 渲染同一条消息，逐字符 diff</td></tr>
+<tr><td>system prompt 训练时没有、推理时有</td><td>模型对系统提示不敏感或行为异常</td><td>统计训练集中带 system 的比例</td></tr>
+<tr><td>重复加 BOS</td><td>轻微但持续的性能损失</td><td>打印 <code>input_ids[:5]</code></td></tr>
+<tr><td>末尾换行 / <code>| trim</code> 行为差异</td><td>生成开头多余空行、停不下来</td><td><code>repr()</code> 打印渲染结果</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+调试 chat template 只有一个可靠动作：<strong>把 token id 序列 decode 回来，用 <code>repr()</code> 打印，逐字符看。</strong>不要看 <code>print()</code> 的结果——它会把换行渲染掉，而换行恰恰是最常出问题的地方。参考实现在训练循环里每 50 步打印一次带特殊 token 的完整生成（<code>skip_special_tokens=False</code>），就是为了让这层信息始终可见：
+<pre><code>full_text = tokenizer.decode(out[0], skip_special_tokens=False)</code></pre>
+</div>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+把 chat template 想成<strong>网络协议</strong>而不是格式化字符串。协议的价值全在于「双方逐字节一致」，任何一方多发一个字节，握手就失败。区别只在于：TCP 握手失败会立刻报错，而 chat template 握手失败只会让模型表现差一点点，然后你花两周去调学习率。
+</div>
+</section>
+
+<section>
+<h2>4. Loss masking：模型到底在学什么</h2>
+
+<h3>目标函数：形式不变，作用域变了</h3>
+
+<p>SFT 的损失和预训练是同一个自回归交叉熵，唯一的区别是<strong>求和范围</strong>。设一条渲染完的对话被 token 化成 $y = (y_1, \dots, y_T)$，定义一个掩码 $m_t \in \{0,1\}$ 表示第 $t$ 个位置是否计入损失，则：</p>
+
+$$
+\mathcal{L}_{\text{SFT}}(\theta) = -\E_{y \sim \mathcal{D}}\left[\frac{\sum_{t=1}^{T} m_t \log \pi_\theta(y_t \mid y_{&lt;t})}{\sum_{t=1}^{T} m_t}\right]
+$$
+
+<p>逐项确认含义：$\pi_\theta(y_t \mid y_{&lt;t})$ 是模型在位置 $t$ 给真实 token $y_t$ 的概率，取自一个形状为 <code>(T, |V|)</code> 的 logits 张量做 softmax 后的对应元素；$m_t = 1$ 当且仅当 $y_t$ 属于某条 assistant 回复（含其结束 token）；分母是归一化项，把损失变成「每个受训 token 的平均负对数似然」。</p>
+
+<p>预训练的写法是同一个式子取 $m_t \equiv 1$。<strong>整个 SFT 的算法内容就到此为止了</strong>——剩下的全是数据工程。</p>
+
+<div class="box math">
+<span class="box-title">推导</span>
+为什么 $m_t$ 出现在 $\log$ 里面而不是外面？因为掩码作用在<strong>逐 token 的似然项</strong>上，不是在整条序列上。展开看：一条对话的完整似然是 $\prod_t \pi_\theta(y_t \mid y_{&lt;t})$，我们只想最大化其中条件于全部上文、但目标是 assistant token 的那些因子。<br><br>
+关键点在于：即使位置 $t$ 被 mask（$m_t=0$），它依然出现在后续位置的<strong>条件</strong> $y_{&lt;t'}$ 里。也就是说，user 的 token 仍然被完整地喂进前向、仍然参与 attention、仍然影响 assistant token 的预测——它们只是不产生梯度信号「让模型更会生成 user 的话」。<strong>Mask 掉的是「被预测的资格」，不是「作为上下文的资格」。</strong>这是初学者最容易搞混的一点。
+</div>
+
+<h3>为什么要 mask prompt</h3>
+
+<p>如果不 mask 会怎样？模型会同时学两件事：怎么回答，以及怎么提问。后者带来三个具体问题：</p>
+
+<ol>
+<li><strong>梯度预算被稀释。</strong>在很多数据集里 prompt 占了序列的一大部分（尤其是带长 system prompt、长文档的样本）。不 mask 意味着大部分梯度花在了你根本不关心的分布上。</li>
+<li><strong>学到「自问自答」的行为。</strong>模型见多了「回答完之后接着出现一个新问题」的模式，推理时就更容易在答完之后自己续一个 <code>&lt;|user|&gt;</code> 再自己答——这正是动手实验里 step 100 左右能观察到的现象。</li>
+<li><strong>污染人格。</strong>模型会吸收用户消息的语气和风格分布。用户 prompt 里常见的祈使句、错别字、粗鲁语气，你不会希望它们进到助手的输出分布里。</li>
+</ol>
+
+<p>作者在原文里的表述很直白：<strong>completion 才是模型真正学的东西</strong>。这句话有一个重要推论——SFT 数据的<strong>质量投入应该压倒性地押在回复上</strong>，prompt 只需要「分布对」，不需要「写得好」。这也是为什么合成数据流程通常是「人写少量种子 prompt → LM 扩写出更多 prompt → 强 LM 生成回复」：prompt 那一环可以粗放，回复那一环不能。</p>
+
+<h3>构造 labels：参考实现</h3>
+
+<p>实现 mask 的标准技巧是利用 PyTorch <code>cross_entropy</code> 的 <code>ignore_index</code>：把不算 loss 的位置的 label 设成 <code>-100</code>，损失函数会自动跳过它们，<strong>并且不把它们计入分母</strong>（所以上面公式里的归一化是自动的）。</p>
+
+<p>参考实现（<code>_src/code/instruction_tuning/utils.py</code> 的 <code>_encode_row</code>）用了一个很干净的办法——<strong>渲染两次，用长度差定位</strong>：</p>
+
+<pre><code>IGNORE_INDEX = -100
+
+def encode_row(messages, tokenizer, max_length):
+    """渲染 messages，只保留最后一轮 assistant 参与 loss。"""
+    # 只训最后一轮：数据必须以 assistant 结尾
+    if not messages or messages[-1]["role"] != "assistant":
+        return None
+
+    # 第一次渲染：去掉最后一条 assistant，并加上 generation prompt
+    #   -> 得到的正好是「推理时模型看到的输入」
+    prompt_ids = tokenizer.apply_chat_template(
+        messages[:-1], tokenize=True, add_generation_prompt=True
+    )
+    # 第二次渲染：完整对话，不加 generation prompt
+    full_ids = tokenizer.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=False
+    )
+
+    # 前 len(prompt_ids) 个位置屏蔽，剩下的就是 assistant 回复 + 结束 token
+    labels = [IGNORE_INDEX] * len(prompt_ids) + list(full_ids[len(prompt_ids):])
+
+    if len(full_ids) &gt; max_length:          # 超长截断（注意会截掉尾部的 EOS）
+        full_ids, labels = full_ids[:max_length], labels[:max_length]
+
+    if all(l == IGNORE_INDEX for l in labels):   # 截断后一个可训 token 都不剩
+        return None
+
+    return {"input_ids": torch.tensor(full_ids),
+            "labels":    torch.tensor(labels)}</code></pre>
+
+<p>「渲染两次取长度差」这个技巧的好处是<strong>完全不依赖对模板内部结构的假设</strong>——不需要知道角色标记长什么样、有没有换行、是不是特殊 token。只要模板对 <code>messages[:-1] + add_generation_prompt</code> 的渲染是 <code>messages</code> 完整渲染的前缀，它就正确。绝大多数模板都满足这个性质。手写字符串查找（<code>text.find("&lt;|assistant|&gt;")</code>）看起来更直接，但一旦模板换族就会静默出错。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+上面代码里的截断分支埋着一个真实陷阱：当序列超过 <code>max_length</code> 被截断时，<strong>末尾的 EOS 会被切掉</strong>。如果你的数据集里有相当比例的样本被截断，模型看到的就全是「没有结束标记的回复」，训出来的模型会倾向于不停。处理方式有三种：拉长 <code>max_length</code>、直接丢弃超长样本、或者截断后强行把最后一个 token 换成 EOS。参考实现选了最简单的截断（教学场景，No Robots 里超 2048 的样本极少），生产环境里建议直接丢弃。
+</div>
+
+<h3>移位：logits 和 labels 差一位</h3>
+
+<p>因果语言模型在位置 $t$ 的输出预测的是位置 $t+1$ 的 token，所以算 loss 前必须对齐：</p>
+
+<pre><code># _src/code/instruction_tuning/utils.py — compute_loss()
+def compute_loss(model, batch):
+    out = model(input_ids=batch.input_ids,
+                attention_mask=batch.attention_mask,
+                use_cache=False)
+    # logits[:, t] 预测 input_ids[:, t+1]，所以砍掉最后一个 logit 和第一个 label
+    shift_logits = out.logits[:, :-1, :].contiguous()   # (B, T-1, |V|)
+    shift_labels = batch.labels[:, 1:].contiguous()     # (B, T-1)
+    return F.cross_entropy(
+        shift_logits.view(-1, shift_logits.size(-1)),   # (B*(T-1), |V|)
+        shift_labels.view(-1),                          # (B*(T-1),)
+        ignore_index=IGNORE_INDEX,                      # -100 的位置整个跳过
+    )</code></pre>
+
+<p>形状值得念一遍：$B$ 是 batch 里的样本数，$T$ 是 padding 后的序列长度，$|V|$ 是词表大小。<code>cross_entropy</code> 默认 <code>reduction="mean"</code>，且 <code>ignore_index</code> 的位置<strong>既不进分子也不进分母</strong>——所以最终得到的是「本 batch 内所有 assistant token 的平均 NLL」。</p>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+这里的 <code>mean</code> 是<strong>按 token 平均</strong>，不是按样本平均。后果是：一条 500 token 的长回复对本 step 梯度的贡献，是一条 50 token 短回复的 10 倍。如果你的数据里长短回复混杂且分布有偏（比如代码题回复长、闲聊回复短），模型的学习就会被长回复主导。有些框架提供「按样本归一化」的选项（先在样本内平均，再在 batch 内平均）。这两种归一化在梯度累积（gradient accumulation）下还会有第二重差异——按 micro-batch 分别取 mean 再相加，等价于给 token 数少的 micro-batch 更高的权重。参考实现用的是最朴素的做法（每个 micro-batch 各自 mean，再除以累积步数），教学上够用，做严肃实验时要留意。
+</div>
+
+<h3>多轮对话：两种 mask 策略</h3>
+
+<p>单轮对话没有歧义。多轮时有两种主流做法：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>策略 1：只训最后一轮</th><th>策略 2：训所有 assistant 轮</th></tr></thead>
+<tbody>
+<tr><td>mask 规则</td><td>只有最后一条 assistant 的 token 计 loss，之前所有内容（含早前的 assistant 回复）全部屏蔽</td><td>只屏蔽 system / user，<strong>每一条</strong> assistant 回复都计 loss</td></tr>
+<tr><td>一条 $N$ 轮对话产出</td><td>1 条样本；也可「展开」成 $N$ 条，每条预测一轮</td><td>1 条样本（也可展开成更多更短的）</td></tr>
+<tr><td>计算效率</td><td>低——展开后同一段上文被反复前向</td><td>高——一次前向拿到所有轮的梯度</td></tr>
+<tr><td>行为偏差</td><td>更贴近推理时的真实条件（模型总是在完整历史后生成最后一轮）</td><td>中间轮的上文里含有模型自己的历史输出，训练时它是「已知正确的」，推理时却可能是自己生成的——存在轻微的 teacher forcing 失配</td></tr>
+<tr><td>常见场合</td><td>多轮数据占比小、或轮间质量差异大时</td><td>大规模多轮 SFT 的默认选择</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>参考实现选了策略 1 的最简版本（<code>messages[-1]</code> 必须是 assistant，前面全 mask），因为它的数据集 No Robots 基本是单轮的，两种策略在这里等价。真正做大规模 SFT 时，策略 2 的效率优势很明显：一条 10 轮对话在策略 1 展开下要跑 10 次前向，策略 2 只要 1 次。</p>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+两种策略的差别可以这样理解：策略 1 把多轮对话当成「$N$ 个独立的单轮任务，只是上文更长」；策略 2 把它当成「一段有多个受训片段的连续文本」。前者更保守、更贵；后者更快、但假设了「中间轮的 assistant 回复质量也值得学」。如果你的多轮数据是人机混合采集的（中间轮由弱模型生成、人只修了最后一轮），策略 1 才是对的。
+</div>
+</section>
+
+<section>
+<h2>5. 超参数与实现细节：和预训练差在哪</h2>
+
+<p>SFT 和预训练共用损失函数、共用模型结构、共用大部分并行策略（张量并行、FSDP 之类的选择基本照搬）。但有五处系统性差异，每一处都有清楚的物理原因。</p>
+
+<h3>5.1 batch size：小一个数量级</h3>
+
+<p>先看真实数字。OLMo 2 的预训练用 <strong>1024 条打包行</strong>（7B）/ <strong>2048 条</strong>（13B），上下文长度 4096，每一行都是由多篇文档拼满序列长度得到的——也就是说预训练每个 batch 大约 $1024 \times 4096 \approx 4.2\times 10^6$ 个受训 token。而同样这两个模型做后训练时，batch size 只有 <strong>256 条 prompt</strong>，而且不填满序列长度。考虑到 SFT 样本平均长度远小于 4096、且 prompt 部分还被 mask 掉，每个 batch 的<strong>实际受训 token 数会低两个数量级以上</strong>。</p>
+
+<p>为什么要小？两个理由：</p>
+
+<ul>
+<li><strong>数据分布更窄。</strong>预训练要在极度异质的语料上求平均梯度，大 batch 用来压方差。SFT 的数据同质得多，梯度本身方差就小，大 batch 带来的降噪收益有限，反而减少了参数更新次数。</li>
+<li><strong>要保住预训练学到的泛化。</strong>SFT 数据总量小（几亿 token 量级），如果用大 batch + 少步数，模型很难被塑形；用小 batch + 多步数，等于用更细的粒度做重定向。</li>
+</ul>
+
+<p>一个反直觉的副作用：小 batch 意味着这个训练任务<strong>没法切到很多卡上</strong>——分布式框架有最小 per-device batch size，全局 batch 只有 256 时，你物理上就用不了几百张卡。原文特意说明这不构成瓶颈：SFT 的总 token 量本来就比预训练小得多，而且后训练需要跑多个种子来挑最好的 checkpoint，与其一个任务霸占整个集群，不如并行跑多个小任务。</p>
+
+<h3>5.2 学习率：低一到两个数量级</h3>
+
+<p>这是最关键的一个超参。给出的具体数字：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>模型</th><th>预训练峰值 LR</th><th>SFT LR</th><th>备注</th></tr></thead>
+<tbody>
+<tr><td>OLMo 2</td><td>$3\times 10^{-4}$</td><td>$1\times 10^{-5}$</td><td>差 30 倍</td></tr>
+<tr><td>Olmo 3</td><td>—</td><td>$5\text{–}8\times 10^{-5}$</td><td>更高，因为用了 sequence packing</td></tr>
+<tr><td>本章参考实现（1B）</td><td>—</td><td>$5\times 10^{-6}$</td><td>小模型 + 小数据 + effective batch 32</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>三个因素共同要求更保守的更新：数据集更小（过拟合风险高）、batch 更小（梯度估计方差大）、初始化极强（预训练权重已经是个很好的解，不该被大步长破坏）。</p>
+
+<p>Olmo 3 把 SFT 学习率提到 $5\text{–}8\times 10^{-5}$ 的理由值得记住，因为它揭示了这些数字之间的耦合关系：Olmo 3 的训练基础设施使用 <strong>sequence packing</strong>——把多条样本塞进同一个训练序列，从而显著提高了「以有效 token 计」的 batch size。更大的 batch 给出方差更低的梯度估计，也就<strong>支持更大的学习率而不失稳</strong>。这个关系叫 <strong>线性缩放律（linear scaling rule）</strong>：batch size 放大 $k$ 倍，学习率大致也可以放大 $k$ 倍。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+不要孤立地抄别人的学习率。<strong>学习率只在给定 batch size（以有效受训 token 计）时才有意义。</strong>看到一个 SFT 配方写 $5\times10^{-5}$，先去查它的 global batch 和是否 packing——如果它 packing 而你不 packing，同样的学习率在你这里可能直接把模型训崩。
+</div>
+
+<p>调度上，标准配方是<strong>短 warmup + 线性衰减到 0</strong>。参考实现的 warmup 比例是 10%：</p>
+
+<pre><code># _src/code/instruction_tuning/utils.py — make_lr_scheduler()
+def make_lr_scheduler(optimizer, total_steps, warmup_ratio):
+    warmup_steps = int(total_steps * warmup_ratio)
+
+    def lr_lambda(step):
+        if step &lt; warmup_steps:                    # 线性升温
+            return (step + 1) / max(1, warmup_steps + 1)
+        remaining = total_steps - step             # 线性衰减到 0
+        return max(0.0, remaining / max(1, total_steps - warmup_steps))
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, lr_lambda)</code></pre>
+
+<p>warmup 在这里的作用和预训练不太一样：预训练的 warmup 是为了让 Adam 的二阶矩估计先稳定下来；SFT 的 warmup 更多是为了<strong>避免在优化器状态全零的前几步就把一个已经很好的预训练权重推歪</strong>。10% 是个常见默认值，实际范围 3%–10% 都见过。</p>
+
+<p>原文还提到一个务实的工程实践：<strong>团队通常会扫多个学习率，然后在留出评测集上挑最好的 checkpoint。</strong>这不是懒惰，是因为 SFT 的最优学习率对数据配比高度敏感——换了数据混合就得重扫。</p>
+
+<h3>5.3 epoch 数与过拟合</h3>
+
+<p>SFT 的典型 epoch 数是 <strong>2–3</strong>（参考实现用 3）。这和奖励模型训练形成对照——RM 通常只训 <strong>1 个 epoch</strong>，多训就过拟合到偏好数据上。</p>
+
+<p>SFT 能训多个 epoch，是因为它的目标是「让模型内化一种格式和风格」，重复见到同样的样本有助于这个内化；但超过 3 个 epoch 之后，模型开始逐字背诵训练回复，表现为：生成变得模板化、多样性坍缩、对 prompt 变化不敏感（原文形容为 "template-shaped slop"）。这个现象在学习率偏高时会提前出现，所以 epoch 数和学习率要一起调。</p>
+
+<h3>5.4 序列打包（sequence packing）</h3>
+
+<p>朴素做法是每条样本一行、短的补 pad。当样本长度分布很偏（有 50 token 的闲聊也有 2000 token 的代码题）时，padding 浪费的算力可以超过 50%。<strong>Packing</strong> 把多条样本首尾相接塞进一个固定长度的序列，把 padding 降到接近 0。</p>
+
+<p>代价是需要处理跨样本的注意力隔离：如果不做处理，样本 B 的 token 能 attend 到样本 A 的内容，这叫「跨文档污染」。现代实现用 <code>flash_attn_varlen</code> 之类的变长注意力接口配合 <code>cu_seqlens</code> 来做块对角掩码。收益是显著的吞吐提升和更大的有效 batch——这正是 Olmo 3 能用更高学习率的原因。</p>
+
+<p>参考实现<strong>没有</strong>做 packing（教学代码，保持可读性），它用最直接的 pad + collate：</p>
+
+<pre><code># _src/code/instruction_tuning/utils.py — _collate()
+max_len = max(ex["input_ids"].size(0) for ex in examples)   # 按 batch 内最长对齐
+for ex in examples:
+    pad = max_len - ex["input_ids"].size(0)
+    input_ids.append(cat([ex["input_ids"], full((pad,), pad_token_id)]))
+    attention_mask.append(cat([ones(len), zeros(pad)]))      # padding 不参与 attention
+    labels.append(cat([ex["labels"], full((pad,), IGNORE_INDEX)]))  # padding 不计 loss</code></pre>
+
+<p>注意它是<strong>动态 padding</strong>（按 batch 内最长而非全局 <code>max_length</code> 对齐），这已经省掉了大部分浪费。再进一步的优化是按长度分桶排序采样，让每个 batch 里的样本长度相近。</p>
+
+<h3>5.5 其余常规项</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>项</th><th>典型值</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>优化器</td><td>AdamW</td><td>与预训练一致</td></tr>
+<tr><td>weight decay</td><td>0.0 – 0.1</td><td>参考实现用 0.0；SFT 数据量小，正则收益不明显</td></tr>
+<tr><td>梯度裁剪</td><td><code>max_grad_norm = 1.0</code></td><td>必开。SFT 数据长度方差大，偶发的长样本会产生尖峰梯度</td></tr>
+<tr><td>精度</td><td>bf16</td><td>比 fp16 数值范围大，不需要 loss scaling</td></tr>
+<tr><td>gradient checkpointing</td><td>开</td><td>省 30–40% 显存，换约 30% 速度</td></tr>
+<tr><td>梯度累积</td><td>凑出目标 global batch</td><td>参考实现 <code>batch_size=4 × accum=8 = 32</code></td></tr>
+<tr><td>参数高效微调</td><td>可选</td><td><a href="https://arxiv.org/abs/2305.14314">QLoRA (2023)</a> 让单卡微调大模型变得可行；但做正式后训练配方时，全参微调仍是主流</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>显存方面给个可对照的量级（1B 模型、bf16、开 gradient checkpointing）：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>配置</th><th>约需显存</th></tr></thead>
+<tbody>
+<tr><td><code>batch_size=4</code>，<code>max_length=2048</code></td><td>~14–18 GB</td></tr>
+<tr><td><code>batch_size=8</code>，<code>max_length=2048</code></td><td>~22–24 GB</td></tr>
+<tr><td><code>batch_size=4</code>，<code>max_length=4096</code></td><td>~22–24 GB</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>结论：一张 24 GB 的消费级卡足够跑通一个 1B 模型的完整 SFT。这也是把 SFT 当作后训练入门第一课的现实基础——它是整本书里唯一一个几乎人人都能亲手完整复现的训练阶段。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+超参数里真正需要认真扫的只有<strong>学习率</strong>一个；batch size 挑一个显存放得下的、epoch 数选 2 或 3、warmup 10%、裁剪 1.0，这些抄默认值就行。把精力从调参转移到数据上——SFT 阶段的性能差异，九成来自数据，一成来自超参。
+</div>
+</section>
+
+<section>
+<h2>6. 数据：质量、规模与配比</h2>
+
+<h3>四条经过时间检验的原则</h3>
+
+<p>原文把最佳实践压缩成四条，每条背后都有具体的实证来源：</p>
+
+<ol>
+<li><strong>高质量数据是性能的关键，而质量主要指回复的质量。</strong>因为 prompt 大多被 mask 掉了，模型不会学着去预测 prompt。</li>
+<li><strong>约 100 万条 prompt 足以训出一个能支撑优秀 RLHF / 后训练的模型。</strong>继续扩大仍有收益，但衰减很快。</li>
+<li><strong>最好的 prompt 是与下游关心的任务同分布的 prompt。</strong></li>
+<li><strong>如果 SFT 之后还有多个训练阶段，模型能从 SFT 数据的一部分噪声里恢复过来。</strong>把整条优化链路设计好，比死磕单个阶段更重要。</li>
+</ol>
+
+<p>第 4 条是很多人忽略的一条，也是最能省时间的一条。它的含义是：不要在 SFT 数据清洗上追求完美——后面的 DPO / RL 阶段会把一部分脏数据的影响冲掉。真正致命的是<strong>系统性错误</strong>（格式错、模板不一致、整类数据分布偏了），而不是<strong>随机噪声</strong>（个别回复写得不好）。</p>
+
+<h3>数据规模的演变史</h3>
+
+<p>这条时间线本身就是一份研究史：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>时期</th><th>规模</th><th>代表</th><th>特点</th></tr></thead>
+<tbody>
+<tr><td>ChatGPT 发布后不久（2022–23）</td><td>~1 万条</td><td><a href="https://huggingface.co/datasets/HuggingFaceH4/no_robots">No Robots</a>、InstructGPT 的 SFT 集</td><td>纯人写，逐条昂贵，但当时就是 SOTA</td></tr>
+<tr><td>窄域对齐</td><td>1 千条量级</td><td><a href="https://arxiv.org/abs/2305.11206">LIMA: Less Is More for Alignment (2023)</a></td><td>只做 chat 对齐（不含数学 / 代码等硬技能）时，小而精的数据集就能有很强表现</td></tr>
+<tr><td>开源复现期（2023–24）</td><td>10 万–100 万条</td><td>Alpaca、OpenAssistant、Tülu 系列</td><td>合成数据 + 人写数据混合，配方公开</td></tr>
+<tr><td>当前（通用）</td><td>~100 万 prompt / ~3 亿 token</td><td><a href="https://arxiv.org/abs/2411.15124">Tülu 3 (2024)</a></td><td>大规模合成 + 严格质量过滤 + 去污染</td></tr>
+<tr><td>当前（推理模型）</td><td>~200 亿 token</td><td><a href="https://arxiv.org/abs/2512.13961">Olmo 3 (2025)</a>、<a href="https://arxiv.org/abs/2506.04178">OpenThoughts (2025)</a></td><td>prompt 数量未必更多，但<strong>每条 prompt 的 token 数暴涨</strong>（长思维链）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>注意最后一行的转折点：从 Tülu 3 的 3 亿 token 到 Olmo 3 的 200 亿 token，一年内涨了约 70 倍，但这个增长<strong>不是靠加 prompt 数量</strong>，而是靠每条回复变长——推理模型的 SFT 数据里，一条回复可能包含数千 token 的思维链。作者明确指出：随着推理模型的流行，SFT 的 <strong>prompt 数量甚至略有下降</strong>，而 token 数大涨。已有工作把这个规模再推大 10 倍以上，而基本极限（以及它与后续 RL 阶段如何相互作用）目前<strong>还没有答案</strong>。这是一个开放问题。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+「大约 100 万 prompt」这个数字要放在正确的语境里读——它是<strong>做一个通用的、准备进入 RLHF 流程的模型</strong>所需的量级，不是每个人都需要的量。作者同时给的另一半是：窄域内 <strong>1–10K 条高质量样本</strong>就能造出有实际影响力的专用模型。也就是说这条曲线的两端都是可用的工作点，中间那段（10 万条左右）反而最尴尬——不够撑起通用能力，又比精心策划 1 万条贵得多。<strong>先想清楚你要的是哪一端。</strong>
+</div>
+
+<h3>各阶段的 prompt 预算</h3>
+
+<p>成功的后训练从两件东西开始：<strong>针对目标技能的有意义评测</strong>，和<strong>代表这些技能的 prompt 集合</strong>。Tülu 3 给出的各阶段预算量级：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>阶段</th><th>prompt 量级</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>监督微调（SFT）</td><td>~100 万</td><td>覆盖面最广</td></tr>
+<tr><td>偏好微调（DPO / RLHF）</td><td>~100 万</td><td>与 SFT 部分重叠是有益的</td></tr>
+<tr><td>强化微调（RLVR 等）</td><td>~1 万–10 万</td><td>可验证的高质量 prompt 稀缺，数据是瓶颈</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>这些数字方差很大（近期工作把 RL 阶段的规模显著推高了），但要点不变：<strong>prompt 是每一个阶段的起始原料。</strong>没有对路的 prompt，再好的算法也无从发力。</p>
+
+<h3>合成数据：现在的主流做法</h3>
+
+<p>沿着 <a href="https://arxiv.org/abs/2212.10560">Self-Instruct (2022)</a> 的路线，构建 SFT 数据的标准流程是：</p>
+
+<ol>
+<li>先准备 $N$ 条高质量 prompt（通常人写）；</li>
+<li>让一个强 LM 对这些指令做变体扩写；</li>
+<li>用另一个（或同一个）强 LM 生成回复；</li>
+<li>结果：轻松拿到 10 倍以上的训练数据。</li>
+</ol>
+
+<p>这里有一个重要的难度不对称：<strong>回复的质量是简单的那一半</strong>——强模型（GPT-4o、Llama 3.1 405B 之类）对大多数指令都能生成不错的回复。难的是 prompt 的覆盖面。而<strong>人类数据在分布外或新任务上仍然不可替代</strong>——作者点名的例子是医疗、法律这类「知识工作」任务：现有模型在这些领域生成的数据质量不足以自举，必须请领域专家来写。</p>
+
+<h3>SFT 的设计流程：两条并行的轨道</h3>
+
+<figure>
+<img src="images/tulu3.png" alt="Tülu 3 后训练流程：策划 prompt、SFT、DPO、RLVR，并由开发集评测串联">
+<figcaption>这张 Tülu 3 流程图里，与本章最相关的是最左边和左二两块。左边说明 prompt 从三个来源汇合：公开数据集、按 persona 驱动的合成指令、以及<strong>去污染</strong>（decontaminate，把与评测集重叠的样本剔除，否则评测分数全是假的）。左二那块「data mixing」是 SFT 阶段的全部工程内容——不是调模型，是调配方。注意底部那条回环箭头：技能清单 → prompt 策划 → 训练 → 开发集评测 → 回到技能清单，这是一个闭环迭代，不是一条流水线。</figcaption>
+</figure>
+
+<p>作者把 SFT 数据的构建拆成两条可以并行、且反复迭代的轨道：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>数据混合（mixing）</th><th>数据策划（curation）</th></tr></thead>
+<tbody>
+<tr><td>做什么</td><td>拿现有数据集，加入当前配方，观察性能变化</td><td>找出模型落后的评测，针对性造新数据</td></tr>
+<tr><td>关键动作</td><td>大量精力花在<strong>删数据</strong>并保持性能不掉</td><td>可选地按质量或正确性过滤回复</td></tr>
+<tr><td>顺序</td><td><strong>先做这个</strong>——把手上已有的数据混明白</td><td>再做这个</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>「大量精力花在删数据」这句话值得单独强调。直觉上做 SFT 是「加数据」，但实际的高价值工作往往是反向的：一个数据源可能整体拉低了模型（风格污染、格式不一致、答案质量差），删掉它反而涨点。而且更小的配方意味着更快的迭代周期，复利效应很大。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+「先建完美的数据集，再训模型。」这个顺序是反的。正确的循环是：<strong>混 → 评 → 补 → 再混</strong>，而且第一轮的「混」应该用手上已有的公开数据快速拼出一个 baseline。没有 baseline，你无法判断新造的数据到底有没有用；而造数据是整条流程里最贵的一步。同样重要的是：<strong>先有评测再有数据</strong>——评测告诉你缺什么，缺什么才造什么。
+</div>
+</section>
+
+<section>
+<h2>7. 参考实现走读：一个能跑的最小 SFT</h2>
+
+<p>配套代码在 <code>code/instruction_tuning/</code>，四个文件：<code>config.py</code>（pydantic 配置 + YAML 加载）、<code>utils.py</code>（模型加载、数据、损失、采样）、<code>train.py</code>（训练循环）、<code>configs/sft_olmo2_1b.yaml</code>。没有 sharding、没有数据并行、没有 packing——刻意保持成单卡可读的形态。</p>
+
+<h3>配置：所有关键决策都在这里</h3>
+
+<pre><code># configs/sft_olmo2_1b.yaml
+model_name: allenai/OLMo-2-0425-1B                 # base 模型（不是 -SFT 版本）
+chat_template_source: allenai/OLMo-2-0425-1B-SFT   # base tokenizer 没模板，借一个
+
+dataset_name: HuggingFaceH4/no_robots              # 9.5K 条人写指令-回复
+max_length: 2048
+
+lr: 5.0e-6
+num_epochs: 3
+batch_size: 4
+gradient_accumulation_steps: 8                     # effective batch = 32
+warmup_ratio: 0.1
+weight_decay: 0.0
+max_grad_norm: 1.0
+
+bf16: true
+gradient_checkpointing: true
+
+sample_every: 50            # 每 50 个 optimizer step 打印一次生成样本
+sample_max_tokens: 128
+sample_temperature: 0.7</code></pre>
+
+<p>三个选择值得注意：<strong>模型必须是 base 版</strong>（否则看不到相变）；<strong>数据集是 No Robots</strong>（9.5K 条纯人写，信噪比高，适合做 sanity check，注意它是 CC BY-NC 4.0，仅供学习）；<strong><code>sample_every: 50</code></strong> 是这份代码的教学核心——它让训练过程本身变成可观察的。</p>
+
+<h3>训练循环：梯度累积的标准写法</h3>
+
+<pre><code># train.py（简化）
+optimizer = torch.optim.AdamW(model.parameters(), lr=cfg.lr,
+                              weight_decay=cfg.weight_decay)
+steps_per_epoch = len(dataloader) // accum
+total_steps = steps_per_epoch * cfg.num_epochs
+scheduler = make_lr_scheduler(optimizer, total_steps, cfg.warmup_ratio)
+
+model.train()
+optimizer.zero_grad(set_to_none=True)
+global_step = 0
+
+for epoch in range(cfg.num_epochs):
+    for batch_idx, batch in enumerate(dataloader):
+        loss = compute_loss(model, batch.to(device))
+
+        if loss.isfinite():            # 防御：截断后无可训 token 之类的边界情形
+            (loss / accum).backward()  # 除以 accum，让累积后的梯度等价于大 batch
+
+        if (batch_idx + 1) % accum == 0:
+            # 采样放在 optimizer.step() 之前，所以 step 0 打印的正是 base 模型
+            if cfg.sample_every &gt; 0 and global_step % cfg.sample_every == 0:
+                generate_samples(model, tokenizer, cfg, step=global_step)
+
+            grad_norm = clip_grad_norm_(model.parameters(), cfg.max_grad_norm)
+            optimizer.step()
+            scheduler.step()
+            optimizer.zero_grad(set_to_none=True)
+            global_step += 1</code></pre>
+
+<p>几处细节：</p>
+
+<ul>
+<li><code>(loss / accum).backward()</code>——梯度累积时必须除以累积步数，否则等效学习率被放大了 <code>accum</code> 倍。</li>
+<li><code>loss.isfinite()</code> 的守卫——如果某个 micro-batch 里所有 label 都是 <code>-100</code>，<code>cross_entropy</code> 会返回 <code>nan</code>（0/0）。数据侧已经过滤了这种行，但训练循环再兜一层。</li>
+<li><strong>采样在 <code>optimizer.step()</code> 之前</strong>——这不是随手写的。它保证 <code>global_step == 0</code> 时打印的是<strong>完全没更新过的 base 模型</strong>，于是 W&amp;B / 控制台里就有了一个真正的对照组。</li>
+<li><code>use_cache=False</code>（在 <code>compute_loss</code> 里）——训练时不需要 KV cache，而且它和 gradient checkpointing 冲突。</li>
+</ul>
+
+<h3>数据管线全貌</h3>
+
+<p>把前面几节的碎片拼起来，从 HuggingFace 数据集到一个 batch 的完整路径：</p>
+
+<pre><code>load_dataset("HuggingFaceH4/no_robots")        # -> [{"messages": [...]}, ...]
+        │
+        ├─ _encode_row()                       # 每行：渲染两次 -> input_ids + labels(-100)
+        │      · 丢弃不以 assistant 结尾的行
+        │      · 丢弃截断后无可训 token 的行
+        │
+        ├─ SFTDataset                          # 一个朴素的 list 包装
+        │
+        └─ DataLoader(shuffle=True, collate_fn=_collate)
+               │
+               └─ _collate()                   # 动态 padding 到 batch 内最长
+                      input_ids      &lt;- pad_token_id
+                      attention_mask &lt;- 0
+                      labels         &lt;- IGNORE_INDEX(-100)
+                      ↓
+                  SFTBatch(input_ids, attention_mask, labels)   # 三个 (B, T) 张量</code></pre>
+
+<p>三个张量的语义各不相同，这里再确认一遍，因为混淆它们是最常见的 bug 来源：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>张量</th><th>shape</th><th>控制什么</th><th>padding 位填什么</th></tr></thead>
+<tbody>
+<tr><td><code>input_ids</code></td><td>(B, T)</td><td>模型看到的内容</td><td><code>pad_token_id</code>（内容无所谓，因为被 mask）</td></tr>
+<tr><td><code>attention_mask</code></td><td>(B, T)</td><td>哪些位置可以被 attend</td><td><code>0</code></td></tr>
+<tr><td><code>labels</code></td><td>(B, T)</td><td>哪些位置计 loss、目标是什么</td><td><code>-100</code></td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>在环采样：让相变可见</h3>
+
+<p><code>generate_samples</code> 每隔 <code>sample_every</code> 步对一组固定 prompt 生成一次，并<strong>不跳过特殊 token</strong> 地打印出来：</p>
+
+<pre><code># utils.py — generate_samples()（简化）
+DEFAULT_SAMPLE_PROMPTS = [
+    "What is the capital of France?",
+    "Explain quantum computing in simple terms.",
+    "Write a haiku about programming.",
+    "How does photosynthesis work?",
+]
+
+model.eval()
+for prompt in prompts:
+    messages = [{"role": "user", "content": prompt}]
+    formatted = tokenizer.apply_chat_template(
+        messages, tokenize=False, add_generation_prompt=True   # 推理侧：True
+    )
+    inputs = tokenizer(formatted, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        out = model.generate(**inputs, max_new_tokens=cfg.sample_max_tokens,
+                             do_sample=True, temperature=0.7, top_p=0.9)
+    print(tokenizer.decode(out[0], skip_special_tokens=False))  # 保留特殊 token
+model.train()</code></pre>
+
+<p>用固定 prompt 池（而不是随机抽验证集）是有意的：<strong>同一个 prompt 在不同 step 的输出并排放在一起，才能看出模型在变什么</strong>。而 <code>skip_special_tokens=False</code> 让你能直接观察 <code>&lt;|endoftext|&gt;</code> 出现的位置——也就是「模型学会停」这件事发生的确切时刻。</p>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+<code>generate_samples</code> 里做了 <code>model.eval()</code> / <code>model.train()</code> 的切换。这一步不能省：dropout 在 eval 模式下关闭，否则你看到的采样结果里混着 dropout 噪声。同时注意采样用了 <code>do_sample=True, temperature=0.7</code>——所以同一 step 重复采样结果会变。想做严格对比时把它改成贪心解码（<code>do_sample=False</code>）。
+</div>
+
+<h3>这份实现刻意省略了什么</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>省略项</th><th>生产环境怎么做</th></tr></thead>
+<tbody>
+<tr><td>分布式（FSDP / DeepSpeed）</td><td>7B 以上必须用；1B 单卡够</td></tr>
+<tr><td>sequence packing</td><td>吞吐提升显著，是 Olmo 3 提高学习率的前提</td></tr>
+<tr><td>验证集与 early stopping</td><td>SFT 通常不看验证 loss，而是<strong>定期存 checkpoint，用下游评测套件挑</strong></td></tr>
+<tr><td>checkpoint 保存</td><td>这份代码训完就退出，不存模型（纯观测用途）</td></tr>
+<tr><td>多轮 mask（策略 2）</td><td>只实现了「只训最后一轮」；No Robots 基本单轮</td></tr>
+<tr><td>数据去污染</td><td>正式配方必须做，否则评测分数不可信</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+最后一行的「用下游评测挑 checkpoint 而不是看验证 loss」需要解释一下：SFT 的验证 loss 和你真正关心的能力<strong>相关性很弱</strong>。验证 loss 衡量的是「模型多像训练数据里的那个回复者」，而你想要的是「模型在没见过的任务上表现如何」。两者在训练早期同向，训练后期往往背离——loss 还在降，而评测分数已经开始掉。这是 SFT 阶段最重要的一条方法论。
+</div>
+</section>
+
+<section>
+<h2>8. 什么时候 SFT 就够了</h2>
+
+<h3>SFT 能力的边界在哪</h3>
+
+<p>SFT 是<strong>模仿学习</strong>：它把训练集里的回复分布压进模型。这决定了它的能力上限和适用边界。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>SFT 擅长</th><th>SFT 不擅长</th></tr></thead>
+<tbody>
+<tr><td>建立格式与接口（chat template、工具调用语法、输出结构）</td><td>超越示范者的水平——你的数据是 GPT-4o 生成的，模型上限就在 GPT-4o 附近</td></tr>
+<tr><td>注入风格、语气、人格</td><td>利用「哪个回复更好」这种<strong>相对</strong>信号（那是奖励模型和偏好优化的活）</td></tr>
+<tr><td>把一批已知好的行为快速装进模型</td><td>从<strong>负例</strong>中学习——SFT 只见过正样本，没法学「不要这样答」</td></tr>
+<tr><td>窄域能力（客服、特定格式的抽取、领域问答）</td><td>探索出训练集里不存在的解法（需要 on-policy 采样 + 奖励信号）</td></tr>
+<tr><td>为后续所有阶段提供起点 $\pi_{\text{init}}$ / $\pi_{\text{ref}}$</td><td>可验证任务上逼近极限（RLVR 能显著超过 SFT 上限）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>把这张表反过来读，就得到了「什么时候 SFT 就够了」的判据：</p>
+
+<ol>
+<li><strong>你有一批高质量的目标行为示范，且你不指望模型超过它们。</strong>大多数垂直场景属于这一类——你要的是「稳定地按这个格式办事」，不是「比人类专家更强」。</li>
+<li><strong>任务成功的标准是格式和覆盖面，而不是细腻的质量排序。</strong>如果连人类标注员都难以在两个回复之间可靠地分出高下，偏好数据的信噪比会很差，RLHF 的收益就很小。</li>
+<li><strong>你的迭代预算有限。</strong>SFT 的调试成本大约是 RL 的十分之一：单卡能跑、超参不敏感、失败模式肉眼可见（生成结果一看就知道对不对）。</li>
+</ol>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+作者关于 SFT 最反复强调的一句话是：<strong>「所有后训练都应该从『先看看 IFT 能走多远』开始」</strong>。理由不是 SFT 有多强，而是它给了你一个<strong>诚实的基线</strong>。如果你不知道纯 SFT 能到多少分，你就无法判断后面加的 DPO / PPO 到底贡献了什么——很多号称 RLHF 带来的提升，换个更好的 SFT 配方就能拿到。他同时点出了行业心态问题：IFT 「因为不炫技而常被轻视」。这句吐槽背后是真实的资源错配——团队热衷于搭 RL 基础设施，而 SFT 数据配方无人认领。
+</div>
+
+<h3>SFT 在整条流水线上的三个身份</h3>
+
+<p>即使你确定要做完整的 RLHF，SFT 模型也不只是「第一步的产物」，它在后续阶段同时扮演三个角色：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>身份</th><th>符号</th><th>在哪里用到</th></tr></thead>
+<tbody>
+<tr><td>初始策略</td><td>$\pi_{\text{init}}$</td><td>PPO / GRPO 的优化起点；DPO 的初始参数</td></tr>
+<tr><td>参考策略</td><td>$\pi_{\text{ref}}$</td><td>KL 正则项 $\beta\,\KL(\pi_\theta \,\|\, \pi_{\text{ref}})$ 的锚点；DPO 损失里的分母</td></tr>
+<tr><td>数据生成器</td><td>—</td><td>偏好数据的候选回复来源；拒绝采样的采样源；RM 训练数据的分布</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>第二个身份特别值得留意：整个 RLHF 的目标函数写作</p>
+
+$$
+J(\pi_\theta) = \E_{x\sim\mathcal{D},\, y\sim\pi_\theta(\cdot\mid x)}\big[r_\phi(x, y)\big] - \beta\, \KL\big(\pi_\theta \,\|\, \pi_{\text{ref}}\big)
+$$
+
+<p>其中 $\pi_{\text{ref}}$ <strong>就是 SFT 模型</strong>。也就是说，SFT 模型不仅是起点，它还定义了后续优化的<strong>「合法区域」</strong>——KL 项惩罚偏离它太远。一个糟糕的 SFT 模型不只是让你从更低的地方出发，它还把你锚在一个糟糕的邻域里。这是「SFT 值得认真做」的最强论据。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+SFT 的质量对最终模型有<strong>两重</strong>影响：一重是显式的（起点更高），一重是隐式的（$\pi_{\text{ref}}$ 决定了 KL 约束下的可达集合）。第二重影响在训练日志上完全不可见，却往往是决定性的。
+</div>
+
+<h3>从这里通向后面几章</h3>
+
+<p>讲座里把第 4、5、9 章放在一起讲，是因为它们构成了<strong>从预训练模型到偏好调优模型的最简完整路径</strong>：</p>
+
+<ol>
+<li><strong>指令微调</strong>教会模型跟随指令（提供<em>格式</em>）；</li>
+<li><strong>奖励模型</strong>（<a href="ch05.html">第 5 章</a>）从人类偏好中学会给质量打分（提供<em>信号</em>）；</li>
+<li><strong>拒绝采样</strong>（第 9 章）用这些分数筛出更好的训练数据（提供<em>优化</em>，后续会被 RL 取代）。</li>
+</ol>
+
+<p>值得注意的是第 3 步的实现：拒绝采样生成 $N$ 个候选、用 RM 打分、留下最好的，然后<strong>用与本章完全相同的 SFT 损失</strong>在筛出来的数据上继续训练。也就是说，你在本章学到的一切——chat template、prompt masking、学习率量级——在第 9 章会原封不动地再用一遍，唯一的变化是数据从「人写/合成的示范」变成了「模型自己生成、被奖励模型筛过的示范」。</p>
+
+<p>这个连续性不是巧合。整个后训练方法谱系可以看成一条「数据从哪来」的轴：SFT 用外部给定的数据；拒绝采样用自己生成、外部信号筛过的数据；在线 RL 用自己生成、外部信号加权的数据。损失函数的形式一路上都惊人地相似，变的是<strong>数据的来源和每条数据的权重</strong>。理解这一点，后面几章会轻松很多。</p>
+</section>
+
+<section>
+<h2>本章小结</h2>
+
+<h3>一句话版本</h3>
+
+<p>SFT = 预训练的损失函数 + chat template 格式化的数据 + 只在 assistant token 上算 loss。其余都是工程。</p>
+
+<h3>关键数字速查</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>项</th><th>典型值 / 范围</th><th>来源</th></tr></thead>
+<tbody>
+<tr><td>SFT 学习率</td><td>$1\times10^{-5}$（OLMo 2）～ $5\text{–}8\times10^{-5}$（Olmo 3，带 packing）</td><td>比预训练低 1–2 个数量级</td></tr>
+<tr><td>预训练学习率（对照）</td><td>$3\times10^{-4}$</td><td>OLMo 2</td></tr>
+<tr><td>SFT global batch</td><td>256 条 prompt</td><td>OLMo 2 7B / 13B 后训练</td></tr>
+<tr><td>预训练 batch（对照）</td><td>1024（7B）/ 2048（13B）条打包行 × 4096 token</td><td>OLMo 2</td></tr>
+<tr><td>epoch 数</td><td>2–3</td><td>超过 3 开始模板化</td></tr>
+<tr><td>warmup 比例</td><td>3%–10%，之后线性衰减</td><td>—</td></tr>
+<tr><td>梯度裁剪</td><td>1.0</td><td>必开</td></tr>
+<tr><td>通用模型 prompt 预算</td><td>~100 万</td><td>Tülu 3；再往上收益迅速衰减</td></tr>
+<tr><td>窄域对齐可行下限</td><td>1K–10K 条高质量样本</td><td>LIMA、No Robots</td></tr>
+<tr><td>SFT 数据 token 量</td><td>~3 亿（Tülu 3, 2024）→ ~200 亿（Olmo 3 推理数据, 2025）</td><td>增长主要来自回复变长，不是 prompt 变多</td></tr>
+<tr><td>1B 模型单卡显存</td><td>~14–18 GB（bf16 + checkpointing, bs=4, len=2048）</td><td>参考实现</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>实现检查清单</h3>
+
+<ul>
+<li>☐ 确认 base tokenizer 有 <code>chat_template</code>；没有就从对应的 SFT 版本借。</li>
+<li>☐ 确认 <code>pad_token</code> 存在；用 EOS 顶替时必须保证 padding 位 label 为 <code>-100</code>、attention_mask 为 <code>0</code>。</li>
+<li>☐ 训练渲染用 <code>add_generation_prompt=False</code>，推理渲染用 <code>True</code>。</li>
+<li>☐ 用「渲染两次取长度差」构造 labels，不要用字符串查找。</li>
+<li>☐ 检查是否重复添加了 BOS（打印 <code>input_ids[:5]</code>）。</li>
+<li>☐ 检查超长截断是否切掉了尾部 EOS；比例高就改成丢弃样本。</li>
+<li>☐ logits 与 labels 移位对齐（<code>logits[:, :-1]</code> 对 <code>labels[:, 1:]</code>）。</li>
+<li>☐ 梯度累积时 <code>loss / accum</code>。</li>
+<li>☐ 定期用固定 prompt 池采样，<code>skip_special_tokens=False</code> 打印。</li>
+<li>☐ 训练/推理两侧渲染同一条消息做逐字符 diff。</li>
+<li>☐ 用下游评测挑 checkpoint，不要看验证 loss。</li>
+<li>☐ 训练数据对评测集做去污染。</li>
+</ul>
+
+<h3>最容易踩的五个坑</h3>
+
+<ol>
+<li>角色标记（<code>&lt;|user|&gt;</code>）不一定是特殊 token——OLMo-2 里它就是普通 BPE 片段。</li>
+<li>BOS 和 EOS 可能是同一个 token id（OLMo-2 的 <code>&lt;|endoftext|&gt;</code> 兼任 BOS/EOS/UNK）。</li>
+<li>双重 BOS：<code>apply_chat_template</code> 加一次，二次 <code>tokenizer()</code> 又加一次。</li>
+<li>截断切掉尾部 EOS，导致模型学不会停止。</li>
+<li>训练渲染与推理渲染差几个空白 token——不报错，只掉分。</li>
+</ol>
+</section>
+
+<section>
+<h2>动手实验</h2>
+
+<p>作业代码在 <code>homework/hw1-sft/</code>，基于 <code>code/instruction_tuning/</code>。目标只有一个：<strong>把 base 模型到 assistant 的相变亲眼看一遍</strong>。</p>
+
+<h3>实验一：观察 base → assistant 的转变</h3>
+
+<pre><code>cd homework/hw1-sft/
+uv run python -m instruction_tuning.train \
+    --config instruction_tuning/configs/sft_olmo2_1b.yaml</code></pre>
+
+<p>这会在 <code>allenai/OLMo-2-0425-1B</code>（base）上用 <code>HuggingFaceH4/no_robots</code> 训 3 个 epoch，每 50 个 optimizer step 对一组固定 prompt 采样并打印。一张 24 GB 卡足够。</p>
+
+<p><strong>你会看到什么：</strong></p>
+
+<p><em>step 0（完全没更新过的 base 模型）</em>——模型不认识 chat template，把 <code>&lt;|user|&gt;</code> 当普通文本，输出胡言乱语、重复 prompt、编造出 <code>&lt;|admin|&gt;</code> 这种不存在的角色标记，而且<strong>永远不停</strong>，一路生成到 <code>max_new_tokens</code> 用完。</p>
+
+<p><em>step 100 左右</em>——模型已经学到了「问句后面应该给答案」，但还没学会「答完就停」。典型输出是自问自答：</p>
+
+<pre><code>──────────────────────── Samples @ step 100 ────────────────────────
+╭─ Prompt 1 ───────────────────────────────────────────────────────╮
+│ &lt;|endoftext|&gt;&lt;|user|&gt;                                            │
+│ What is the capital of France?                                   │
+│ &lt;|assistant|&gt;                                                    │
+│ Paris                                                            │
+│ What is the capital of Germany?                                  │
+│ &lt;|assistant|&gt;&gt;                                                   │
+│ Berlin                                                           │
+│ ...                                                              │
+╰──────────────────────────────────────────────────────────────────╯</code></pre>
+
+<p>这段输出是本章前面所有理论的直接证据：答案是对的（知识早就在里面），但<strong>停止行为</strong>和<strong>角色标记的精确形式</strong>（注意那个多出来的 <code>&gt;</code>）都还没学好。</p>
+
+<p><em>step 650 左右</em>——模型给出一个连贯的回复，然后正确发射结束 token，生成终止：</p>
+
+<pre><code>──────────────────────── Samples @ step 650 ────────────────────────
+╭─ Prompt 1 ───────────────────────────────────────────────────────╮
+│ &lt;|endoftext|&gt;&lt;|user|&gt;                                            │
+│ What is the capital of France?                                   │
+│ &lt;|assistant|&gt;                                                    │
+│ The capital of France is Paris.&lt;|endoftext|&gt;                     │
+╰──────────────────────────────────────────────────────────────────╯</code></pre>
+
+<p><strong>配套的 loss 曲线怎么读：</strong>loss 在前 ~150 步陡降——这一段对应的是模型「锁定 chat template」，即学会在结构化位置上预测那几个固定的角色标记和结束 token，这是极易学的部分。之后是长长的缓慢下降，对应的是回复风格的细化。<code>grad_norm</code> 也在同一个早期转折点后稳定下来，之后残留的尖峰对应 batch 里更长/更难的样本。</p>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+loss 曲线的这个形状本身就是「相变」的证据：<strong>前 150 步学的是格式，剩下几百步学的是内容。</strong>格式的信息量极小（几个 token 的确定性位置），所以 loss 掉得快；内容的信息量大且不可完全预测，所以 loss 有下界。如果你看到的曲线是平滑单调下降没有这个拐点，先怀疑 chat template 没生效。
+</div>
+
+<h3>实验二：扫学习率</h3>
+
+<p>复制 <code>sft_olmo2_1b.yaml</code>，只改 <code>lr</code>，分别试 <code>1e-6</code>、<code>5e-6</code>（默认）、<code>5e-5</code>，其余全部固定。</p>
+
+<p><strong>观察目标：</strong>在哪个学习率下模型<em>最早</em>学会「回答并干净地停止」，又在哪个学习率下开始过拟合、产出模板化的套话（原文的说法是 "template-shaped slop"）。这正是「比预训练低一到两个数量级」这条经验法则的实操版本。</p>
+
+<p>建议记录一张表：学习率 × {首次出现正确停止的 step，最终 loss，第 3 个 epoch 末的生成质量主观评分}。你大概率会发现 <code>1e-6</code> 学得太慢（3 个 epoch 结束仍偶尔不停），<code>5e-5</code> 学得很快但后期生成开始千篇一律。</p>
+
+<h3>可以自己加的实验</h3>
+
+<ul>
+<li><strong>关掉 prompt masking。</strong>把 <code>labels</code> 直接设成 <code>input_ids</code>（不置 <code>-100</code>），重跑。观察模型是否更倾向于自问自答、以及吸收用户消息的语气。这是验证第 4 节论断最直接的消融。</li>
+<li><strong>不借 chat template。</strong>用一个自己编的极简模板（比如 <code>"Q: {}\nA: {}"</code>），看模型多快能学会——它会学会，但你随后会发现所有依赖官方模板的推理/评测脚本都不能用了。这能让你切身理解第 1 节说的「格式的传染性」。</li>
+<li><strong>只训一个 epoch 和训五个 epoch 对比。</strong>看多样性坍缩的过程。</li>
+<li><strong>换数据集。</strong>把 <code>dataset_name</code> 换成一个纯代码或纯数学的指令集，观察模型在通用闲聊 prompt 上的表现如何退化——这是数据配比问题的最小演示。</li>
+</ul>
+</section>
+
+<section>
+<h2>延伸阅读</h2>
+
+<h3>指令微调的起源</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/1910.10683">T5: Exploring the Limits of Transfer Learning with a Unified Text-to-Text Transformer (2020)</a> — 把所有 NLP 任务统一成「文本进文本出」，是后来一切指令格式的祖先。</li>
+<li><a href="https://arxiv.org/abs/2109.01652">FLAN: Finetuned Language Models Are Zero-Shot Learners (2021)</a> — 首次系统证明「在多样指令上微调 → 未见任务上的零样本泛化」。</li>
+<li><a href="https://arxiv.org/abs/2110.08207">T0: Multitask Prompted Training Enables Zero-Shot Task Generalization (2021)</a> — 与 FLAN 并行的独立验证，公开了完整的 prompt 模板集。</li>
+<li><a href="https://arxiv.org/abs/2104.08773">Natural Instructions: Cross-Task Generalization via Natural Language Crowdsourcing Instructions (2021)</a> — 用众包指令本身当训练信号，指令数据集设计的早期范本。</li>
+<li><a href="https://arxiv.org/abs/2005.14165">GPT-3: Language Models are Few-Shot Learners (2020)</a> — 另一条线：不改参数、只靠 in-context learning，理解 IFT 解决了什么问题的对照组。</li>
+<li><a href="https://arxiv.org/abs/2203.02155">InstructGPT: Training Language Models to Follow Instructions with Human Feedback (2022)</a> — SFT + RM + PPO 三段式的原始配方，本书后面几章的共同参照点。</li>
+</ul>
+
+<h3>数据规模与质量</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2305.11206">LIMA: Less Is More for Alignment (2023)</a> — 1000 条精挑样本做 chat 对齐的极限实验，「质量 &gt; 数量」这条经验的最强单点证据。</li>
+<li><a href="https://huggingface.co/datasets/HuggingFaceH4/no_robots">No Robots (2023)</a> — 9.5K 条纯人写指令-回复，本章参考实现用的数据集；读它的数据卡能理解人写数据的成本结构。</li>
+<li><a href="https://arxiv.org/abs/2212.10560">Self-Instruct: Aligning Language Models with Self-Generated Instructions (2022)</a> — 合成指令数据的标准流程，后续几乎所有大规模 SFT 数据集的方法学基础。</li>
+<li><a href="https://arxiv.org/abs/2411.15124">Tülu 3: Pushing Frontiers in Open Language Model Post-Training (2024)</a> — 目前最完整的开源后训练配方文档，SFT 数据混合与去污染部分尤其值得逐节读。</li>
+<li><a href="https://arxiv.org/abs/2506.04178">OpenThoughts: Data Recipes for Reasoning Models (2025)</a> — 把 SFT 推到百万级 prompt 仍有增益的证据，也是推理模型 SFT 数据配方的公开样本。</li>
+</ul>
+
+<h3>训练细节与工程</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2501.00656">2 OLMo 2 Furious (2024)</a> — 本章大部分具体超参数（batch 256、SFT lr $1\times10^{-5}$ vs 预训练 $3\times10^{-4}$）的出处。</li>
+<li><a href="https://arxiv.org/abs/2512.13961">Olmo 3 (2025)</a> — 更新的配方：更高的 SFT 学习率 + sequence packing，以及「扫学习率并用留出评测挑 checkpoint」的实践说明。</li>
+<li><a href="https://arxiv.org/abs/2305.14314">QLoRA: Efficient Finetuning of Quantized LLMs (2023)</a> — 让单张消费卡微调大模型成为可能，在算力受限时是唯一选项。</li>
+<li><a href="https://arxiv.org/abs/2310.16944">Zephyr: Direct Distillation of LM Alignment (2023)</a> — 另一种 chat template 与「用强模型输出蒸馏对齐」的完整开源配方。</li>
+</ul>
+
+<h3>模板与指令结构</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2404.13208">The Instruction Hierarchy: Training LLMs to Prioritize Privileged Instructions (2024)</a> — 从三角色扁平结构走向分层权限体系，解释了现代模型为什么要区分「系统消息」和「更高层指令」。</li>
+<li><a href="https://github.com/openai/harmony">OpenAI Harmony</a> — 用通道（analysis / commentary / final）替代 Jinja 模板的工程方案，理解推理模型 + 工具调用时代模板复杂度往哪走。</li>
+<li><a href="https://huggingface.co/docs/transformers/chat_templating">HuggingFace Chat Templating 文档</a> — <code>apply_chat_template</code> 的参数语义，尤其是 <code>add_generation_prompt</code> 与 <code>continue_final_message</code> 的区别。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="ch03.html"><span class="dir">← 上一章</span>训练全景</a>
+  <a class="nxt" href="ch05.html"><span class="dir">下一章 →</span>奖励建模</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

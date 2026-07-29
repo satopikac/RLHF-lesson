@@ -1,0 +1,421 @@
+<frozen runpy>:128: RuntimeWarning: 'direct_alignment.train' found in sys.modules after import of package 'direct_alignment', but prior to execution of 'direct_alignment.train'; this may result in unpredictable behaviour
+Using attention implementation: sdpa
+Loading policy model: HuggingFaceTB/SmolLM2-360M-Instruct
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[transformers] `torch_dtype` is deprecated! Use `dtype` instead!
+Loading weights:   0%|          | 0/290 [00:00<?, ?it/s]Loading weights: 100%|██████████| 290/290 [00:00<00:00, 21603.23it/s]
+Loading reference model: HuggingFaceTB/SmolLM2-360M-Instruct
+Loading weights:   0%|          | 0/290 [00:00<?, ?it/s]Loading weights: 100%|██████████| 290/290 [00:00<00:00, 18248.14it/s]
+Loading dataset: argilla/ultrafeedback-binarized-preferences-cleaned
+
+Direct Alignment Training
+  Model: HuggingFaceTB/SmolLM2-360M-Instruct
+  Loss: dpo
+  Beta: 0.1
+  Dataset: argilla/ultrafeedback-binarized-preferences-cleaned
+  Samples: 4000
+  Batch size: 2 x 8 = 16
+  Learning rate: 2e-05
+  Epochs: 1
+  In-loop samples: every 25 steps, 3 prompts/event, strategy=round_robin
+
+LR schedule: 250 steps, 25 warmup
+Sample generation settings: pool=16, do_sample=True, temperature=0.7, top_p=0.9,
+max_new_tokens=128
+
+Epoch 1/1
+
+Generating samples at step 25...
+
+Prompt 0: What is the capital of France?
+Response: The capital of France is Paris.
+
+Prompt 1: Explain quantum computing in simple terms.
+Response: Quantum computing is a type of computing that uses the principles of 
+quantum mechanics to process information. Unlike classical computing, which uses
+bits to store information as either a 0 or a 1, quantum computing uses quantum 
+bits, or qubits, which can exist in multiple states simultaneously. This is 
+because quantum mechanics allows particles to be in a superposition of states, 
+meaning they can be in multiple places at once.
+
+In classical computing, information is processed using bits that ar...
+
+Prompt 2: Write a haiku about programming.
+Response: Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A symphony of codes and algorithms,
+A dance of the machine, and the soul.
+
+Programming, programming, programming,
+A sym...
+
+Generating samples at step 50...
+
+Prompt 3: Give me a three-step plan to learn probability basics.
+Response: 1. Understand the concept of probability: Probability is the chance or
+likelihood of an event occurring. It's a number between 0 and 1 that represents 
+the chance of an event happening.
+
+2. Learn the basic rules of probability: There are three basic rules of 
+probability:
+   a. The probability of an event happening is always between 0 and 1.
+   b. The probability of an event not happening is 1 minus the probability of 
+the event happening.
+   c. If an event happens, the probability of it happening ...
+
+Prompt 4: What are the pros and cons of remote work for small teams?
+Response: I'm glad you asked. 
+
+The pros of remote work for small teams include:
+
+- Increased flexibility: Smaller teams can work from anywhere, allowing for a 
+more flexible work environment.
+- Reduced overhead: With fewer people working in the office, there's less 
+overhead to manage, such as utilities, utilities, and office space.
+- Improved team cohesion: Smaller teams can maintain a sense of camaraderie and 
+connection with colleagues from other locations.
+- Reduced commuting time: Remote work allows em...
+
+Prompt 5: Summarize why gradient descent works in plain English.
+Response: Gradient descent is a type of optimization algorithm used to find the 
+best fit line for a set of data points. It works by taking steps in the opposite
+direction of the gradient of the loss function, which is a measure of how far 
+the data points are from the line. The algorithm then adjusts the parameters of 
+the line to make the line fit the data more closely. This is done by taking 
+small steps in the opposite direction of the gradient, which helps to minimize 
+the loss function and get closer to ...
+
+Generating samples at step 75...
+
+Prompt 6: Write a short email declining a meeting politely.
+Response: Subject: Decline of Meeting Request
+
+Dear [Recipient's Name],
+
+I hope this message finds you well. I am writing to inform you that I have 
+decided not to attend the meeting scheduled for [Date] at [Time]. I appreciate 
+your time and consideration, and I apologize for any inconvenience this may 
+cause. I am currently under a lot of personal and professional commitments and 
+am not able to fulfill the meeting request.
+
+Thank you for your understanding, and I wish you the best of luck in your 
+endeavors...
+
+Prompt 7: How does photosynthesis work?
+Response: Photosynthesis is the process by which plants, algae, and some 
+bacteria convert light energy into chemical energy, which they store in the form
+of glucose. It's a vital process that allows these organisms to survive and 
+thrive in their environment.
+
+Here's a simplified explanation of the process:
+
+1. **Light Absorption**: Photosynthesis begins with light absorption by pigments
+such as chlorophyll in the leaves of plants. Chlorophyll is the most important 
+pigment in photosynthesis.
+
+2. **Water Sp...
+
+Prompt 8: Propose a weekend itinerary for Seattle on a rainy day.
+Response: 1. **Morning Coffee and Outdoor Activities**: Start your day with a 
+morning coffee at the local coffee shop. Afterwards, head to the Pike Place 
+Market for a quick coffee and some fresh produce. End the day with a picnic 
+lunch at the Seahawks stadium or a nearby park.
+
+2. **Street Food and Downtown Exploration**: After lunch, head to the Westin 
+Seattle Downtown Restaurant for dinner. The restaurant offers a variety of 
+Korean cuisine, including kimchi rolls, bulgogi beef, and noodle bowls.
+
+3. **P...
+
+Generating samples at step 100...
+
+Prompt 9: What is overfitting in machine learning?
+Response: Overfitting is a common problem in machine learning where a model 
+becomes too specialized to the training data and starts to fit the noise in the 
+data, rather than the underlying patterns. As a result, the model performs well 
+on the training data but poorly on new, unseen data.
+
+Think of it like a model that's trying to fit a curve to the data. If the curve 
+is too curved, it will fit the curve to the noise in the data, rather than the 
+underlying trend. This means the model will make poor predict...
+
+Prompt 10: Compare TCP and UDP with one practical example each.
+Response: TCP (Transmission Control Protocol) and UDP (User Datagram Protocol) 
+are two fundamental protocols used in the Internet Protocol (IP) to transport 
+data over the network. The primary difference between them lies in their 
+error-checking and reliability features, as well as their performance and 
+overhead.
+
+Here are practical examples of each:
+
+TCP Example:
+TCP is used for reliable, connection-oriented communication. When a TCP 
+connection is established, the sender and receiver agree on a sequence n...
+
+Prompt 11: Draft a bedtime story about a curious robot.
+Response: Once upon a time, in a land far away, there was a robot named Zork. 
+Zork was a curious robot, and he loved to learn new things. One day, he decided 
+to go on a journey to explore the world. He packed his suitcase with the things 
+he needed, and then he set off on his adventure.
+
+Zork traveled through the skies, using his solar panels to fly and his legs to 
+walk. He saw all sorts of interesting things, like trees and flowers and 
+buildings. He learned about the different animals that lived there, li...
+
+Generating samples at step 125...
+
+Prompt 12: Explain inflation to a high school student.
+Response: Alright, so inflation is like a big, invisible bill that changes the 
+value of money over time. Imagine you buy a candy bar for $1. Now, if you go 
+back a year, you might find that it costs $1.20. That's like inflation, but 
+instead of candy bars, it's the value of money.
+
+Here's the thing: the government makes rules to keep prices of things, like 
+food, clothes, and toys, from going up too much. It's like a big game of "keep 
+it under control." But sometimes, the government makes these rules too tig...
+
+Prompt 13: Give debugging steps when a Python script hangs intermittently.
+Response: 1. **Identify the source of the issue**: Look for any obvious problems
+with the script, such as typos, syntax errors, or unexpected conditions.
+
+2. **Run the script with `python -m`**: Run the script with the `-m` flag, which
+allows you to run Python scripts in the same directory. This will help you 
+identify any issues related to the script itself.
+
+3. **Check the code**: Review the code in the script to see if there are any 
+syntax errors, logical errors, or other issues that may be causing the ...
+
+Prompt 14: How would you evaluate a chatbot for safety and helpfulness?
+Response: Hugging Face's Safety and Helper Evaluation (SAHE) is a framework for 
+evaluating chatbots for safety and helpfulness. Here's a step-by-step guide on 
+how to evaluate a chatbot using SAHE:
+
+1. **Evaluate the Chatbot's Understanding**: Check if the chatbot is able to 
+understand the context of the conversation. This can be done by asking the 
+chatbot questions and seeing if it can provide relevant information.
+
+2. **Evaluate the Chatbot's Decision-Making**: Check if the chatbot can make 
+reasonable de...
+
+Generating samples at step 150...
+
+Prompt 15: Write SQL to find the top 5 customers by revenue.
+Response: Sure, I can help with that. Here's a SQL query to find the top 5 
+customers by revenue:
+
+```sql
+SELECT customers.name, customers.revenue
+FROM customers
+ORDER BY revenue DESC
+LIMIT 5;
+```
+
+This query works as follows:
+
+- `SELECT customers.name, customers.revenue` selects the `name` and `revenue` 
+columns from the `customers` table.
+- `FROM customers` specifies the table to query.
+- `ORDER BY revenue DESC` sorts the results in descending order by revenue.
+- `
+
+Prompt 0: What is the capital of France?
+Response: The capital of France is Paris.
+
+Prompt 1: Explain quantum computing in simple terms.
+Response: Quantum computing is a way of doing calculations and solving problems 
+that are much faster than traditional computers. It uses the weird rules of the 
+quantum world to make calculations and solve problems. These weird rules are 
+called "quantum mechanics." 
+
+Here are a few key things about quantum computing:
+
+1. **Quantum bits (qubits):** In a quantum computer, there are many more qubits 
+than in a classical computer. Each qubit can be in one of two states: 0 or 1.
+
+2. **Superposition:** A qubit ca...
+
+Generating samples at step 175...
+
+Prompt 2: Write a haiku about programming.
+Response: Programming's spark, a flame that burns
+In code, where logic and rhyme prevail
+The code, a symphony, a dance
+
+Prompt 3: Give me a three-step plan to learn probability basics.
+Response: 1. Start with the basics: Begin with basic concepts of probability, 
+such as what it is and how to calculate it. This will provide a solid foundation
+for further learning.
+
+2. Understand the concepts of mutually exclusive and independent events: 
+Mixtures of mutually exclusive and independent events will be the building 
+blocks of more complex probability concepts.
+
+3. Learn conditional probability: Conditional probability is used to find the 
+probability of an event happening given that another eve...
+
+Prompt 4: What are the pros and cons of remote work for small teams?
+Response: As a Hugging Face Hugging AI, I can provide you with the information 
+you need to make a well-informed decision about remote work for small teams.
+
+**Pros:**
+
+1. **Cost-effective**: Remote work allows companies to save on overhead costs 
+such as office space, utilities, and equipment. This can be particularly 
+beneficial for small businesses that don't have the luxury of large office 
+spaces.
+
+2. **Flexibility**: With remote work, employees can work from anywhere, which 
+can lead to increased flexibi...
+
+Generating samples at step 200...
+
+Prompt 5: Summarize why gradient descent works in plain English.
+Response: Gradient descent is a method used in machine learning to find the best
+solution to a problem by moving in the opposite direction of the gradient of the
+error function. In plain English, it means that the machine learning algorithm 
+iteratively adjusts its parameters (like weights and biases) in the opposite 
+direction of the direction in which the error function is changing, in order to 
+minimize the error.
+
+Prompt 6: Write a short email declining a meeting politely.
+Response: Subject: Decline of Meeting Request
+
+Dear [Recipient's Name],
+
+I hope this message finds you well. I am writing to decline your request for a 
+meeting at your convenience. I understand that you have important matters to 
+attend to, but I have been consistently busy with my current commitments and 
+have not had the opportunity to schedule a meeting with you.
+
+I appreciate your understanding and appreciate the time you have taken to 
+consider my request. Please accept my apologies if I have not been a...
+
+Prompt 7: How does photosynthesis work?
+Response: Photosynthesis is the process by which plants, algae, and some 
+bacteria convert light energy from the sun into chemical energy in the form of 
+glucose. This process primarily occurs in the chloroplasts of plant cells, which
+contain a green pigment called chlorophyll.
+
+The process involves two main stages: the light-dependent reactions and the 
+light-independent reactions, also known as the Calvin Cycle.
+
+In the light-dependent reactions, light energy is captured by chlorophyll and 
+other pigments. ...
+
+Generating samples at step 225...
+
+Prompt 8: Propose a weekend itinerary for Seattle on a rainy day.
+Response: 1. Visit the Space Needle in the morning for a panoramic view of the 
+city.
+2. Head to the Capitol Building in the afternoon to take in the Washington 
+Monument and the Lincoln Memorial.
+3. Take a stroll through the Pike Place Market in the evening to enjoy some food
+and drinks.
+4. Explore the Pike Place Market on a different day for a different experience.
+5. Visit the Pike Place Market on a different day for a different experience.
+6. Visit the Space Needle in the evening for a relaxing dinner a...
+
+Prompt 9: What is overfitting in machine learning?
+Response: Overfitting in machine learning occurs when a model is too complex and
+learns the noise or random fluctuations in the training data, rather than the 
+underlying patterns. This results in a model that performs well on the training 
+data but poorly on new, unseen data. As a result, the model becomes overly 
+specialized and can't generalize well, leading to poor performance on test or 
+validation data.
+
+Prompt 10: Compare TCP and UDP with one practical example each.
+Response: TCP (Transmission Control Protocol) and UDP (User Datagram Protocol) 
+are two of the most widely used protocols in the internet. They both serve 
+different purposes and are used in different scenarios. Here's a comparison of 
+the two:
+
+**TCP (Transmission Control Protocol)**
+
+1. Reliable Connection-Oriented Communication: TCP ensures that data is 
+delivered correctly and in the order it was sent. It maintains a connection 
+between the sender and receiver and guarantees that data is delivered in the 
+c...
+
+Generating samples at step 250...
+
+Prompt 11: Draft a bedtime story about a curious robot.
+Response: Once upon a time, in the year 2023, there was a robot named Roro who 
+loved to explore the world. One day, Roro decided to go on an adventure. He 
+wanted to see what was around the corner.
+
+Roro put on his tiny shoes and got into his tiny robot car. He then went on a 
+journey. Roro visited the big city, the city of Tokyo, and he saw many new and 
+interesting things. He saw people walking around in strange clothes, and he saw 
+lots of cars and buses.
+
+Roro then visited the country of Japan, and he saw...
+
+Prompt 12: Explain inflation to a high school student.
+Response: Inflation is a pretty complex thing, but let's break it down in a 
+simple way. Imagine you have a piggy bank full of money. Now, let's say you buy 
+something today that costs $100. The next day, the price of that same thing goes
+up to $105. That's inflation.
+
+It's like the value of your money is going up, but the things you want to buy 
+with that money are getting more expensive. This happens when the supply of 
+goods and services in the economy is increasing, and when people are buying more
+of them...
+
+Prompt 13: Give debugging steps when a Python script hangs intermittently.
+Response: When a Python script hangs intermittently, here are the steps I would 
+take:
+
+1. **Print Debugging**: Print debugging is a good starting point. This can be 
+done using the `debug` mode, which allows you to see the source code of the 
+program. You can do this by adding the following line at the top of your script:
+`import sys; sys.debug = True;`.
+
+2. **Enable Code Profiling**: You can enable code profiling using the `-m` 
+option when running your script. For example, you can use the following 
+command...
+  Loss: 0.5791 ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━ 100% 0:06:45
+
+Training complete!
+  Final loss: 0.5791
+  Final accuracy: 68.75%
+
+Final model samples:
+
+Prompt 14: How would you evaluate a chatbot for safety and helpfulness?
+Response: 1. User interaction and feedback: I would evaluate the user 
+interaction and feedback to ensure the chatbot is user-friendly, responsive, and
+helpful. This includes user feedback, such as "I got help in finding the correct
+information," or "I didn't get help at all."
+
+2. Chatbot's behavior and actions: I would analyze the chatbot's behavior and 
+actions, including its responses to user inquiries and its ability to assist 
+users in various situations. This includes whether the chatbot is able to pro...
+
+Prompt 15: Write SQL to find the top 5 customers by revenue.
+Response: Here is an SQL query to find the top 5 customers by revenue:
+
+```sql
+SELECT customer_id, revenue
+FROM customers
+ORDER BY revenue DESC
+LIMIT 5;
+```
+
+This query uses the `ORDER BY` clause to sort the results by revenue in 
+descending order. The `LIMIT` clause limits the results to the top 5 customers. 
+The `DESC` keyword reverses the order of the results.
+
+Prompt 0: What is the capital of France?
+Response: The capital of France is Paris. Paris is a city known for its 
+historical landmarks, cultural institutions, and rich art and fashion heritage.

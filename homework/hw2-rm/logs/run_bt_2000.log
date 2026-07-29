@@ -1,0 +1,59 @@
+<frozen runpy>:128: RuntimeWarning: 'reward_models.train_preference_rm' found in sys.modules after import of package 'reward_models', but prior to execution of 'reward_models.train_preference_rm'; this may result in unpredictable behaviour
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Building preference dataset with 2000 pairs...
+Generating train split:   0%|          | 0/60917 [00:00<?, ? examples/s]Generating train split:  30%|██▉       | 18000/60917 [00:00<00:00, 176797.47 examples/s]Generating train split:  76%|███████▌  | 46000/60917 [00:00<00:00, 233923.52 examples/s]Generating train split: 100%|██████████| 60917/60917 [00:00<00:00, 228826.87 examples/s]
+Dataset size: 2000 pairs
+Train size: 1800 pairs
+Validation size: 200 pairs
+Loading model: Qwen/Qwen3-0.6B-Base
+Loading weights:   0%|          | 0/310 [00:00<?, ?it/s]Loading weights:  50%|█████     | 155/310 [00:00<00:00, 1547.46it/s]Loading weights: 100%|██████████| 310/310 [00:00<00:00, 1443.79it/s]Loading weights: 100%|██████████| 310/310 [00:00<00:00, 1455.91it/s]
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/home/qingyu/RLHF-lesson/_src/code/reward_models/train_preference_rm.py", line 722, in <module>
+    main()
+  File "/home/qingyu/RLHF-lesson/_src/code/reward_models/train_preference_rm.py", line 698, in main
+    model = train_preference_rm(
+            ^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/reward_models/train_preference_rm.py", line 462, in train_preference_rm
+    loss, r_chosen, r_rejected = model(**batch)
+                                 ^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/reward_models/train_preference_rm.py", line 227, in forward
+    r_rejected = self.get_reward(rejected_ids, rejected_mask)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/reward_models/train_preference_rm.py", line 202, in get_reward
+    hidden = self.get_hidden_states(input_ids, attention_mask)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/reward_models/base.py", line 74, in get_hidden_states
+    outputs = self.model(
+              ^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/transformers/utils/generic.py", line 911, in wrapper
+    output = func(self, *args, **kwargs)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/transformers/models/qwen3/modeling_qwen3.py", line 505, in forward
+    logits = self.lm_head(hidden_states[:, slice_indices, :])
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1779, in _wrapped_call_impl
+    return self._call_impl(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/torch/nn/modules/module.py", line 1790, in _call_impl
+    return forward_call(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/home/qingyu/RLHF-lesson/_src/code/.venv/lib/python3.12/site-packages/torch/nn/modules/linear.py", line 134, in forward
+    return F.linear(input, self.weight, self.bias)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 298.00 MiB. GPU 0 has a total capacity of 15.46 GiB of which 222.50 MiB is free. Process 3129813 has 8.35 GiB memory in use. Including non-PyTorch memory, this process has 6.78 GiB memory in use. Of the allocated memory 6.42 GiB is allocated by PyTorch, and 42.68 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
+Trainable parameters: 596.05M
+LR scheduler: linear_decay | total optimizer steps: 113 | warmup steps: 11

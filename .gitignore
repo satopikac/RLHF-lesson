@@ -1,0 +1,28 @@
+# ---- Python 环境（体积 7.1G，用 `cd _src/code && uv sync` 重建）----
+_src/code/.venv/
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# ---- 训练产物与权重（可重新生成，不入库）----
+outputs/
+checkpoints/
+wandb/
+*.pt
+*.pth
+*.ckpt
+*.safetensors
+
+# ---- 缓存 ----
+.cache/
+.ipynb_checkpoints/
+
+# ---- 系统 ----
+.DS_Store
+Thumbs.db
+
+# 说明：homework/**/logs/ 下的 *.log 与 *.jsonl 是实验证据，**故意保留**，
+# 它们是 homework/RESULTS.md 里那些数字的原始出处。

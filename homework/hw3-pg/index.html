@@ -1,0 +1,450 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HW3 · 策略梯度（GRPO） — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script src="../../assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="../../assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="../../index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; <a href="../index.html">配套作业</a></div>
+  <div class="eyebrow">HOMEWORK 03</div>
+  <h1>策略梯度（GRPO）</h1>
+  <p class="subtitle">在一个「把单词倒着拼」的程序化任务上跑通完整的在线 RL 循环——生成、打分、算优势、更新，然后学会问那个最要紧的问题：这一组 rollout 里到底有没有可学的差异。</p>
+  <div class="meta">
+    <span>对应章节：<a href="../../ch06.html">第 6 章 · 策略梯度方法</a></span>
+    <span>参考实现：<code>_src/code/policy_gradients/</code></span>
+    <span>配置：<code>policy_gradients/configs/grpo.yaml</code></span>
+    <span>状态：⚠ 本机未实跑</span>
+  </div>
+</header>
+
+<section>
+<h2>0. 任务目标</h2>
+
+<div class="box warn">
+<span class="box-title">本组尚未实跑</span>
+<strong>本组作业在本次会话中没有实际运行</strong>，原因是显存不足：上游默认基座 <code>Qwen/Qwen3-1.7B</code> 做全参数训练，加上 AdamW 状态和 rollout 缓存，远超本机剩余的约 6.9 GiB 可用显存（详见第 5 节）。
+<br><br>
+因此，<strong>下面的内容是任务设计与预期观察点，不是实测结果。</strong>本页不给出任何具体的实验数值——凡是「该盯哪些指标」「指标健康时是什么形态」「不健康时说明什么」都会写清楚，但不会出现任何「我们跑出了 X」。真正的实测记录只在 <code>homework/RESULTS.md</code> 里，那里目前只有 HW1、HW2、HW4 三组。
+</div>
+
+<p><a href="../../ch06.html">第 6 章</a>把策略梯度的整个算法族压缩成了一个式子：</p>
+
+$$
+\Delta\theta \;\propto\; \Psi_t\,\nabla_\theta\log\pi_\theta(a_t\mid s_t)
+$$
+
+<p>所有算法的差别只在两条轴上：$\Psi_t$（「刚才那次到底好不好」）怎么估，以及更新怎么被约束住。GRPO 在第一条轴上给出的答案特别简洁——<strong>同一个 prompt 采一组回复，用组内的 z-score 当优势</strong>，从而彻底省掉了 PPO 里那个学出来的价值模型。</p>
+
+<p>这一组作业的目标不是「把 spell_backward 刷到 100%」，而是让你亲手把在线 RL 循环的每个环节看一遍，并建立三个判断力：<strong>(1)</strong> 知道该看哪些数——策略梯度的 loss 几乎没有解释性，真正的信号是奖励分量；<strong>(2)</strong> 知道 GRPO 空转时长什么样——组内 rollout 全对或全错时优势恒为 0、梯度为 0，训练在「正常运行」的外表下什么都没学到，第 4 节整节讲它；<strong>(3)</strong> 知道在线 RL 的算力账怎么算——每个优化步都要先做一次批量生成，生成远比反向传播贵。</p>
+
+<div class="box key">
+<span class="box-title">为什么用 spell_backward 这个玩具任务</span>
+它来自 <a href="https://github.com/open-thought/reasoning-gym">Reasoning Gym</a>，是程序化生成的：给一个单词，要求倒着拼出来。这个任务的三个性质决定了它非常适合当第一个 RL 任务——
+<strong>(1)</strong> 奖励是<strong>程序判定</strong>的，不需要奖励模型，排除掉了「RM 本身有没有信号」这个混杂变量；
+<strong>(2)</strong> 失败模式<strong>肉眼可辨</strong>，你一眼就能看出模型是拼错了、格式坏了、还是根本没在推理；
+<strong>(3)</strong> 难度<strong>连续可调</strong>（<code>min_word_len</code> / <code>max_word_len</code>），可以直接控制「组内有没有对比度」这个核心变量。
+<br><br>
+这其实就是<a href="../../ch07.html">第 7 章</a> RLVR 的最小形态：把奖励模型换成一个验证函数，算法一行都不用改。
+</div>
+</section>
+
+<section>
+<h2>1. 运行命令与循环结构</h2>
+
+<p>上游给出的起始命令是：</p>
+
+<pre><code>cd _src/code/
+uv sync
+
+# 可选：把指标打到自己的 W&amp;B（不设则用 configs 里的 wandb_project）
+export WANDB_PROJECT=rlhf-book
+
+python -m policy_gradients.train --config policy_gradients/configs/grpo.yaml</code></pre>
+
+<p>建议同时用指标包装器把逐步指标落盘（上游每步指标只进 wandb，控制台只有进度条）：</p>
+
+<pre><code>METRICS_JSONL=homework/hw3-pg/logs/metrics_grpo.jsonl \
+WANDB_MODE=disabled \
+python homework/tools/run_with_metrics.py policy_gradients.train \
+    --config policy_gradients/configs/grpo.yaml</code></pre>
+
+<p>这个包装器的原理和注意事项见 <a href="../hw4-dpo/">HW4 第 6 节</a>——它对本组同样适用，因为 <code>policy_gradients/train.py</code> 用的是同一套 <code>wandb.log</code> 约定。</p>
+
+<div class="box tip">
+<span class="box-title">务必后台运行</span>
+在线 RL 的每一个优化步都要先跑一次批量生成。这是本组和前两组最大的体感差别：<strong>SFT/DPO 是「读数据→前向→反向」，RL 是「生成→打分→算优势→前向→反向」</strong>，而生成通常占掉大部分墙钟时间。前台跑很容易在产出任何有用指标之前就超时，请用 <code>nohup</code> 或后台任务的方式启动，然后定期看日志。
+</div>
+
+<h3>一个训练步里发生了什么</h3>
+
+<p>照着 <code>train.py</code> 和 <code>rollout.py</code> 读一遍，一个 step 的骨架是：<strong>取 <code>prompts_per_step</code> 个题目 → 每题采 <code>num_rollouts</code> 条回复（这就是 GRPO 的「组」）→ <code>compute_rewards</code> 用环境的 <code>score_answer</code> 判定正确性并加上格式奖励 → <code>compute_advantages</code> 按损失类型算优势 → 按 <code>train_batch_size</code> × <code>batch_acc</code> 做梯度累积并更新。</strong></p>
+
+<p>注意其中两个「批大小」是<strong>独立的概念</strong>：<code>prompts_per_step × num_rollouts</code> 决定这一步用多少样本估梯度（统计意义上的 batch），<code>train_batch_size</code> 只决定一次前向塞多少条进显存（工程意义上的 micro-batch）。前者改了算法行为，后者只改显存占用。</p>
+</section>
+
+<section>
+<h2>2. <code>grpo.yaml</code> 逐项拆解</h2>
+
+<p>上游配置全文（<code>_src/code/policy_gradients/configs/grpo.yaml</code>）：</p>
+
+<pre><code>data:
+  size: 3000
+  specs:
+    - name: spell_backward
+      weight: 1
+      config:
+        min_word_len: 3
+        max_word_len: 10
+
+loss: grpo
+model_name: Qwen/Qwen3-1.7B
+clip_eps_lo: 0.2
+clip_eps_hi: 0.2
+beta: 0.0            # KL penalty coefficient (0 = disabled)
+kl_estimator: kl3
+lr: 5e-6
+temperature: 0.6
+top_p: 0.95
+top_k: 20
+min_p: 0.0
+max_new_tokens: 512
+prompts_per_step: 4
+num_rollouts: 8
+train_batch_size: 2
+batch_acc: 4
+max_norm: 1.0
+seed: 42
+model_device_id: 0</code></pre>
+
+<h3>任务与数据</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>字段</th><th>默认</th><th>作用与调参含义</th></tr></thead>
+<tbody>
+<tr><td><code>data.size</code></td><td>3000</td><td>程序化生成多少道题。<strong>它同时决定了训练总步数</strong>（题目消耗完就结束）。调小会更快重复见到同类题目，调大覆盖更广但收敛更慢。</td></tr>
+<tr><td><code>data.specs[].name</code></td><td><code>spell_backward</code></td><td>Reasoning Gym 的任务名。可以换成别的任务，或写多条做混合训练（<code>weight</code> 控制采样比例）。</td></tr>
+<tr><td><code>min_word_len</code> / <code>max_word_len</code></td><td>3 / 10</td><td><strong>任务难度旋钮，也是最重要的「对比度旋钮」之一。</strong>词太短则几乎全对，词太长则几乎全错，两种情况都会让组内优势塌成 0（第 4 节）。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>算法与更新约束</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>字段</th><th>默认</th><th>作用与调参含义</th></tr></thead>
+<tbody>
+<tr><td><code>loss</code></td><td><code>grpo</code></td><td>决定优势怎么算、损失怎么写。改成 <code>reinforce</code>/<code>rloo</code>/<code>drgrpo</code>/<code>dapo</code> 等即切换算法（第 6 节）。</td></tr>
+<tr><td><code>clip_eps_lo</code> / <code>clip_eps_hi</code></td><td>0.2 / 0.2</td><td>PPO 式重要性比裁剪的上下界。GRPO 用对称裁剪；CISPO/DAPO 故意用不对称的上界（<code>clip_eps_hi</code> 更大）来给低概率 token 更多上升空间。</td></tr>
+<tr><td><code>beta</code></td><td><strong>0.0</strong></td><td>对参考模型的 KL 惩罚系数，<strong>默认关闭</strong>。这和第 6 章的观察一致：在推理类训练里 KL 惩罚的普及度整体下降，很多代码干脆完全关掉。注意：设成 &gt;0 会额外加载一份参考模型，显存直接多一份权重。</td></tr>
+<tr><td><code>kl_estimator</code></td><td><code>kl3</code></td><td>k1/k2/k3 三种 KL 估计器，只在 <code>beta &gt; 0</code> 时生效。k3 是无偏且非负的那个（Schulman 的经典笔记）。</td></tr>
+<tr><td><code>max_norm</code></td><td>1.0</td><td>梯度范数裁剪。RL 里梯度尖峰是常态，这一项基本不该关。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>采样设置（在线 RL 特有，也最容易被忽视）</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>字段</th><th>默认</th><th>作用与调参含义</th></tr></thead>
+<tbody>
+<tr><td><code>temperature</code></td><td>0.6</td><td><strong>直接决定组内多样性。</strong>调太低 → 8 条回复几乎一模一样 → 无对比度 → 无梯度；调太高 → 格式错误暴增，噪声压过信号。</td></tr>
+<tr><td><code>top_p</code> / <code>top_k</code> / <code>min_p</code></td><td>0.95 / 20 / 0.0</td><td>截断式采样。它们和 temperature 一起构成「探索强度」，但注意：<strong>截断会让实际采样分布不等于 $\pi_\theta$</strong>，严格来说引入了 off-policy 偏差。</td></tr>
+<tr><td><code>max_new_tokens</code></td><td>512</td><td>生成长度上限。<strong>截断的回复会被判为失败</strong>，如果模型爱写长思考，这一项设小会人为压低正确率。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>批大小与优化</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>字段</th><th>默认</th><th>作用与调参含义</th></tr></thead>
+<tbody>
+<tr><td><code>prompts_per_step</code></td><td>4</td><td>每个优化步用几个不同的题目。<strong>决定梯度估计的「跨题目」方差。</strong></td></tr>
+<tr><td><code>num_rollouts</code></td><td>8</td><td>每题采几条，即 GRPO 的组大小 $G$。<strong>决定组内基线的质量和「有没有对比度」的概率</strong>——本组最关键的一个参数。REINFORCE 和 PPO 的配置里它是 1。</td></tr>
+<tr><td><code>train_batch_size</code> / <code>batch_acc</code></td><td>2 / 4</td><td>micro-batch 与梯度累积。只影响显存和速度，不改变算法语义。</td></tr>
+<tr><td><code>lr</code></td><td>5e-6</td><td>优化器是 Adam。RL 的学习率通常比 SFT 低。换基座时<strong>不要照抄</strong>——HW4 用实测数据演示了照抄学习率的后果。</td></tr>
+<tr><td><code>format_weight</code></td><td><strong>0.5</strong>（未写在 YAML 里，用的是 <code>config.py</code> 的默认值）</td><td>格式奖励在总奖励里的权重。下一节详述。</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box warn">
+<span class="box-title">注意配置文件里没写的字段</span>
+<code>format_weight</code> 是奖励函数的重要组成部分，却<strong>不在 YAML 里</strong>，只存在于 <code>config.py</code> 的默认值中。改配置前先把 <code>Config</code> 类通读一遍——只看 YAML 会让你以为自己已经控制了所有变量。
+</div>
+</section>
+
+<section>
+<h2>3. 该盯哪些指标</h2>
+
+<p>先把奖励是怎么合成的看清楚，否则指标名只是三个单词。<code>utils.py::compute_rewards</code> 的逻辑是：</p>
+
+<pre><code>correctness = _correctness_reward(dataset, completions, entries)  # 环境判定
+penalty     = _response_penalties(lengths, cfg)                   # 非 DAPO 时恒为 0
+format      = _format_reward(completions)                         # 见下
+
+total = correctness + penalty + cfg.format_weight * format
+binary = correctness * (format == 1.0)</code></pre>
+
+<p>其中格式奖励是四个标签各 0.25 分：</p>
+
+<pre><code>&lt;think&gt;   +0.25
+&lt;/think&gt;  +0.25
+&lt;answer&gt;  +0.25
+&lt;/answer&gt; +0.25</code></pre>
+
+<p>训练循环每步把这些分量取均值，以 <code>avg_&lt;key&gt;</code> 的形式记录。你会看到 <code>avg_total</code>、<code>avg_correctness</code>、<code>avg_format</code>、<code>avg_penalty</code>、<code>avg_binary</code>，另有 <code>loss</code> 和 <code>grad_norm</code>。</p>
+
+<h3>三个核心指标</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>指标</th><th>含义</th><th>健康的形态</th><th>不对劲时说明什么</th></tr></thead>
+<tbody>
+<tr>
+<td><code>avg_correctness</code></td>
+<td>环境给出的正确性得分（<code>dataset.score_answer</code>）</td>
+<td>缓慢上升。这是<strong>唯一真正的任务信号</strong></td>
+<td>长期贴 0 = 任务对当前模型太难；长期贴 1 = 太简单。<strong>两种情况都会让 GRPO 空转</strong>（第 4 节）</td>
+</tr>
+<tr>
+<td><code>avg_format</code></td>
+<td>四个标签各 0.25 的格式分</td>
+<td><strong>通常最先饱和到 1.0</strong>——格式比内容容易学得多</td>
+<td>它都不动，说明梯度根本没流对地方，先去查采样输出和 mask，别去调优化器</td>
+</tr>
+<tr>
+<td><code>avg_binary</code></td>
+<td>正确性 <strong>且</strong> 格式满分才计 1</td>
+<td>最严格、最能反映真实进展的一条</td>
+<td>它和 <code>avg_correctness</code> 长期背离，说明模型答对了但格式在坏，或反之</td>
+</tr>
+</tbody>
+</table>
+</div>
+
+<div class="box tip">
+<span class="box-title">读指标的顺序很重要</span>
+<strong>策略梯度的 loss 值本身几乎没有解释性</strong>：它是优势加权的 log-prob，而优势被标准化过（均值为 0），所以 loss 只会在 0 附近抖动，下降不代表变好。推荐的排查顺序是：<strong>1)</strong> 采样出来的文本长什么样（没格式 / 复读 / 空回复？）；<strong>2)</strong> <code>avg_format</code> 有没有在动；<strong>3)</strong> 组内奖励方差是不是恒为 0；<strong>4)</strong> 最后才是 loss 和 <code>grad_norm</code>。
+</div>
+
+<h3>还要看文本本身</h3>
+
+<p>参考实现每步都会打印一次 rollout 样本和各奖励分量的均值。<strong>请真的去读那些文本</strong>，尤其是训练早期——程序化任务的好处就在这里：单词倒着拼对没对，你零点几秒就能判断，而这个判断是任何聚合指标都给不了的。</p>
+
+<p>值得留意的定性现象：模型有没有真的在 <code>&lt;think&gt;</code> 里做逐字母分解；是不是学会了把标签写全但内容空洞（<strong>典型的奖励 hack</strong>）；回复是不是撞到 <code>max_new_tokens</code> 被截断（截断通常判失败，看起来像「变笨了」，其实是长度预算问题）。</p>
+</section>
+
+<section>
+<h2>4. 组内对比度：GRPO 空转的头号原因</h2>
+
+<p>这是本组作业真正要教的东西。<strong>第一个该问的问题不是「正确率涨了吗」，而是「每个 prompt 组里有没有对比度」。</strong></p>
+
+<h3>为什么优势会恒等于 0</h3>
+
+<p>GRPO 的优势就是组内 z-score。<code>utils.py::compute_standardized_advantages</code> 一行写完：</p>
+
+<pre><code>def compute_standardized_advantages(rewards, eps=1e-8):
+    return (rewards - rewards.mean(dim=0, keepdim=True)) / (rewards.std(dim=0, keepdim=True) + eps)</code></pre>
+
+<p>写成公式，对一个大小为 $G$ 的组：</p>
+
+$$
+A_i \;=\; \frac{r_i - \mu_G}{\sigma_G + \varepsilon}, \qquad \mu_G=\frac{1}{G}\sum_{j=1}^{G} r_j,\quad \sigma_G=\operatorname{std}(r_1,\dots,r_G)
+$$
+
+<p>现在考虑一组 8 条 completion <strong>全对</strong>（或<strong>全错</strong>）的情形：所有 $r_i$ 相等 $\Rightarrow$ $\mu_G = r_i$ $\Rightarrow$ 分子逐项为 0，$\sigma_G = 0$。于是</p>
+
+$$
+A_i = \frac{0}{0 + \varepsilon} = 0 \quad \text{对所有 } i
+$$
+
+<p>那个 <code>eps</code> 的唯一作用是防止 0/0 变成 NaN——<strong>它救的是数值稳定性，不是学习信号</strong>。优势全 0，损失里的 $\Psi_t$ 全 0，这一组对梯度的贡献<strong>严格等于零</strong>。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<strong>组内相对方法是靠差异吃饭的，没有差异就没有信号。</strong>GRPO 用「组内基线」换掉了价值模型，代价就是：当一个 prompt 上所有采样结果一样好（或一样烂）时，它对训练的贡献是 0，但你照样为它付了完整的生成算力。
+<br><br>
+这就是为什么「太简单」和「太难」是同一种失败：<strong>信息量在 $\bar r \to 0$ 和 $\bar r \to 1$ 两端同时消失，在 $\bar r \approx 0.5$ 附近最大。</strong>这也是 RLVR 配方里「课程难度」和「动态过滤」这两件事存在的根本原因。
+</div>
+
+<h3>怎么诊断</h3>
+
+<p>诊断方法很直接：<strong>记录零方差组的占比随训练步数的变化。</strong>上游没有专门 log 这个量，但它就在 <code>rollout.py</code> 里唾手可得——<code>rewards["total"]</code> 的 shape 就是 <code>[num_rollouts, 1]</code>，加一行 <code>.std()</code> 即可。<strong>本组建议你自己把这个指标加上去</strong>，它比任何现成指标都更能解释训练为什么不动。粗糙一点的读法是看每步打印的 rollout 面板：<code>correctness</code> 长期贴 0 或贴 1 不动，问题就不在优化器，而在采样设置或任务难度。</p>
+
+<h3>DAPO 是怎么处理这件事的</h3>
+
+<p>值得对照着看一眼 <code>rollout.py::_dapo_filter</code>：</p>
+
+<pre><code>def _dapo_filter(self, exp):
+    """Drop the group if every completion has min or max correctness."""
+    correctness = exp.rewards["correctness"]
+    all_min = (correctness == self.cfg.accuracy_min_reward).all()
+    all_max = (correctness == self.cfg.accuracy_max_reward).all()
+    if all_min or all_max:
+        return None
+    return exp</code></pre>
+
+<p>DAPO 的「动态采样（dynamic sampling）」就是<strong>把零对比度的组直接丢掉，然后继续采样直到凑满一个 batch</strong>。这不改变数学，只改变每步实际参与更新的有效样本数——在正确率接近饱和的阶段，差别可以非常大。跑 <code>dapo.yaml</code> 对比 <code>grpo.yaml</code> 时的重点就是：<strong>为了凑满一个 batch，DAPO 需要多采多少条？</strong>这其实就是「零对比度组占比」的另一种测量方式。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+「训练不动 → 调学习率 / 换优化器 / 换损失函数」。在 GRPO 上这个反射几乎总是错的。
+<strong>如果组内没有对比度，梯度严格为 0，你把学习率调到天上去也是 0 × lr = 0。</strong>
+<br><br>
+正确的顺序是：先确认有对比度（组内奖励方差 &gt; 0 的比例是多少），再谈优化。
+决定对比度的是 <code>num_rollouts</code>、<code>temperature</code> 和任务难度——<strong>这三者和你用 GRPO 还是 DAPO 一点关系都没有</strong>。这也是理解「为什么 RLVR 的配方常常在动优化器之前，花大量精力调采样设置和数据难度」的最短路径。
+</div>
+</section>
+
+<section>
+<h2>5. 显存：为什么本机跑不动，以及怎么换基座</h2>
+
+<p>本组没能实跑的原因很具体。本机是 2 × RTX 5080（各 16303 MiB），但另一个进程常驻占用 GPU0 约 8.35 GiB、GPU1 约 11.4 GiB，<strong>所有实验只能在 GPU0 剩余的约 6.9 GiB 里完成</strong>。而上游 <code>grpo.yaml</code> 的默认基座是 <code>Qwen/Qwen3-1.7B</code>，做全参数训练。</p>
+
+<h3>算一笔显存账</h3>
+
+<p>1.7B 参数的全参数在线 RL 训练，显存要装下这些东西：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>占用项</th><th>量级</th><th>说明</th></tr></thead>
+<tbody>
+<tr><td>模型权重（bf16）</td><td>约 2 字节/参数</td><td>1.7B → 约 3.4 GB</td></tr>
+<tr><td>梯度</td><td>与权重同量级</td><td>再来一份</td></tr>
+<tr><td>Adam 优化器状态</td><td><strong>两份</strong>（一阶矩、二阶矩）</td><td>这是最大的一块；<code>train.py</code> 用的是 <code>optim.Adam</code></td></tr>
+<tr><td>激活值</td><td>随 batch × 序列长度增长</td><td><code>max_new_tokens: 512</code>，且没开梯度检查点</td></tr>
+<tr><td>生成时的 KV cache</td><td>随并发 rollout 数增长</td><td>每步要生成 <code>prompts_per_step × num_rollouts</code> 条</td></tr>
+<tr><td>（可选）参考模型</td><td>再加一份权重</td><td>只在 <code>beta &gt; 0</code> 时加载</td></tr>
+<tr><td>（可选）价值模型</td><td>再加一份权重 + 它自己的优化器状态</td><td>只有 PPO 需要</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>上游 README 给出的参考是：策略梯度训练 Qwen3-1.7B <strong>约需 16GB 单卡</strong>。约 6.9 GiB 显然不够，这就是本组停在这里的原因——不是代码问题，是资源问题。<strong>跑之前先用 <code>nvidia-smi</code> 确认卡上还剩多少</strong>：「16GB 的卡」和「16GB 可用」是两件完全不同的事。</p>
+
+<h3>换小基座的思路</h3>
+
+<p>要在这种预算下跑通，可行的方向按「性价比」排序：</p>
+
+<ol>
+<li><strong>换更小的基座。</strong>上游 <code>CLAUDE.md</code> 给出的经验值是 Qwen3-0.6B 约 4GB、Qwen3-1.7B 约 8–10GB（无 LoRA 全量微调）。把 <code>model_name</code> 换成 0.6B 量级的模型是最直接的一步。<strong>注意：换基座之后学习率必须重新扫</strong>——HW4 用实测数据证明了照抄学习率的后果。</li>
+<li><strong>降低生成压力。</strong><code>max_new_tokens</code> 从 512 降下来，<code>prompts_per_step</code> 和 <code>train_batch_size</code> 调小。但 <code>num_rollouts</code> <strong>要非常谨慎地动</strong>——它直接决定组内对比度（第 4 节），砍它等于砍掉学习信号本身。宁可砍 <code>prompts_per_step</code> 也别砍 <code>num_rollouts</code>。</li>
+<li><strong>开梯度检查点。</strong>上游经验是省 30–40% 显存，代价是重算激活。注意它会禁用 KV cache，生成阶段要记得关掉再开。</li>
+<li><strong>确认 <code>beta: 0.0</code>。</strong>只要 KL 惩罚是关的，就不会加载参考模型，省下整整一份权重。默认配置已经是关的，别手贱打开。</li>
+<li><strong>避开 PPO。</strong><code>ppo.yaml</code> 需要额外的价值模型（权重 + 优化器状态），是所有配置里最吃显存的。<strong>显存紧张时 GRPO 恰恰是最合适的选择</strong>——这也正是 GRPO 被发明出来的动机之一。</li>
+</ol>
+
+<div class="box warn">
+<span class="box-title">另一个环境坑（本机实测确认）</span>
+上游 <code>code/pyproject.toml</code> 给 x86_64 Linux 钉的是 <strong>cu126</strong> 轮子，装出来的 torch 的 <code>get_arch_list()</code> 不含 <code>sm_120</code>，而 RTX 5080 是 Blackwell。症状很阴险：<code>torch.cuda.is_available()</code> 返回 <strong>True</strong>，只有真正启动 kernel 时才报 <code>no kernel image is available for execution on the device</code>。定位方法是比对 <code>get_device_capability(0)</code> 与 <code>get_arch_list()</code>；修复方式见 <code>homework/RESULTS.md</code>。
+</div>
+</section>
+
+<section>
+<h2>6. 自选消融</h2>
+
+<h3>消融一：扫「对比度旋钮」</h3>
+
+<p>复制 <code>grpo.yaml</code>，一次只改一项：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>参数</th><th>调小会怎样</th><th>调大会怎样</th></tr></thead>
+<tbody>
+<tr><td><code>num_rollouts</code>（组大小 $G$）</td><td>组内对比度下降，越来越多的组退化成零方差；同时组内基线 $\mu_G$ 的估计也变差</td><td>信号更稳，但每步生成量线性上升——这是最贵的一个旋钮</td></tr>
+<tr><td><code>temperature</code></td><td>采样坍缩，一组回复几乎一模一样 → 无对比度</td><td>格式错误的回复暴增，噪声压过信号</td></tr>
+<tr><td><code>data.size</code></td><td>更快重复见到同一批题，容易过拟合到题型</td><td>覆盖更广，但收敛更慢、总时长更长</td></tr>
+<tr><td><code>format_weight</code></td><td>格式奖励占比低，模型可能一直不学格式，<code>avg_binary</code> 起不来</td><td>模型可能只优化格式、放弃解题（<strong>一种奖励 hack</strong>：<code>avg_format</code> 满分而 <code>avg_correctness</code> 不动）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p><strong>每一组都请同时记录「零方差组占比」</strong>（第 4 节的自定义指标）。这个实验的意义在于：它让「$G$、temperature、题目难度共同决定了组内有没有可学的差异」这件事，从一句话变成一张你自己画出来的曲线。</p>
+
+<p>另外，<code>min_word_len</code> / <code>max_word_len</code> 是最干净的难度旋钮：把它们调到「当前模型大约一半能做对」的区间，理论上信息量最大，值得自己验证。</p>
+
+<h3>消融二：REINFORCE / RLOO / GRPO 三者对比</h3>
+
+<pre><code>python -m policy_gradients.train --config policy_gradients/configs/reinforce.yaml
+python -m policy_gradients.train --config policy_gradients/configs/rloo.yaml
+python -m policy_gradients.train --config policy_gradients/configs/grpo.yaml</code></pre>
+
+<p>这三个配置的差别<strong>本质上只在优势怎么算</strong>（<code>utils.py::compute_advantages</code> 里三行分支）：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>算法</th><th>优势</th><th><code>num_rollouts</code></th><th>基线是什么</th></tr></thead>
+<tbody>
+<tr><td>REINFORCE</td><td>直接用 <code>rewards["total"]</code></td><td>1</td><td>无组内基线</td></tr>
+<tr><td>RLOO</td><td>$\frac{K}{K-1}(r_i - \bar r)$，留一法</td><td>8</td><td>组内均值（不含自己）</td></tr>
+<tr><td>GRPO</td><td>$(r_i - \mu_G)/(\sigma_G + \varepsilon)$</td><td>8</td><td>组内均值，<strong>再除标准差</strong></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>对比两件事：<strong>正确性信号上升得多快</strong>，以及<strong>损失曲线有多抖</strong>。第 6 章的理论预测是 RLOO/GRPO 的梯度方差明显更小，这个对比会让「组内 baseline 到底有什么用」比任何公式都直观。注意三份配置的 <code>data.size</code> 并不相同（REINFORCE 15000、RLOO 1000、GRPO 3000），<strong>做严格对比时要对齐「消耗的生成算力」而不是「优化步数」</strong>。</p>
+
+<h3>消融三：再往变体家族里走一步</h3>
+
+<ul>
+<li><strong><code>drgrpo.yaml</code> vs <code>grpo.yaml</code></strong>：Dr. GRPO 去掉了 std 归一化（<code>compute_nonstandardized_advantages</code> 就是不除 $\sigma_G$）。第 6 章讲的「std 归一化会引入对低方差问题的偏好偏置」在这里可以实测。</li>
+<li><strong><code>dapo.yaml</code> vs <code>grpo.yaml</code></strong>：观察动态采样把零对比度组丢掉之后，有效样本数怎么变，以及为凑满 batch 需要多采多少。</li>
+<li><strong>打开 KL 惩罚</strong>：把 <code>beta</code> 从 0.0 调到一个小的正值，观察正确率上升速度和「回复漂移程度」的权衡。注意这会多加载一份参考模型，显存要留够。</li>
+</ul>
+</section>
+
+<section>
+<h2>本组小结</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>问题</th><th>答案</th></tr></thead>
+<tbody>
+<tr><td>第一个该看的指标是什么？</td><td>不是 loss，是 <code>avg_format</code>（最容易学，它不动说明梯度根本没流对地方），然后是 <code>avg_correctness</code> 和 <code>avg_binary</code>。</td></tr>
+<tr><td>GRPO 最常见的失败模式？</td><td><strong>组内没有对比度</strong>：8 条 rollout 全对或全错，优势恒为 0，梯度为 0，训练在「正常运行」的外表下空转。</td></tr>
+<tr><td>对比度由什么决定？</td><td><code>num_rollouts</code>、<code>temperature</code>、任务难度（<code>min_word_len</code>/<code>max_word_len</code>）——<strong>和你用 GRPO 还是 DAPO 一点关系都没有</strong>。</td></tr>
+<tr><td>loss 曲线怎么读？</td><td>基本不读。策略梯度的 loss 是优势加权的 log-prob，没有「误差」语义，下降不代表变好。</td></tr>
+<tr><td>本机为什么没跑？</td><td>1.7B 全参数 + Adam 状态 + rollout 缓存 &gt; 约 6.9 GiB 可用显存。换更小的基座或等 GPU 空闲。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>交付物清单</h3>
+
+<ul>
+<li>你实际使用的配置文件（如果换了基座或改了任何超参，把改动和理由一并记下来）。</li>
+<li>完整日志 + 逐步指标 JSONL（用 <code>homework/tools/run_with_metrics.py</code> 落盘）。</li>
+<li>一张随步数变化的表或图，至少包含 <code>avg_correctness</code>、<code>avg_format</code>、<code>avg_binary</code> 三条曲线。</li>
+<li><strong>组内对比度的统计</strong>：零方差组占比随训练怎么变。这是本组作业真正的核心交付物。</li>
+<li>训练前后各若干条 rollout 原文，用来说明模型的行为变化（或没有变化）。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="../hw2-rm/"><span class="dir">← 上一页</span>HW2 · 奖励模型</a>
+  <a class="nxt" href="../hw4-dpo/"><span class="dir">下一页 →</span>HW4 · 直接偏好优化（DPO）</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

@@ -1,0 +1,527 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HW4 · 直接偏好优化（DPO） — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="../../assets/style.css">
+<script src="../../assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="../../assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="../../index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; <a href="../index.html">配套作业</a></div>
+  <div class="eyebrow">HOMEWORK 04</div>
+  <h1>直接偏好优化（DPO）</h1>
+  <p class="subtitle">四行 PyTorch 就能写完的损失函数，为什么还是有一半人第一次跑不出信号——一次有完整实测记录的 DPO 实验，外加一个上游代码里的静默 bug。</p>
+  <div class="meta">
+    <span>对应章节：<a href="../../ch08.html">第 8 章 · 直接对齐算法</a></span>
+    <span>配置：<code>homework/hw4-dpo/dpo_smol360m.yaml</code></span>
+    <span>参考实现：<code>_src/code/direct_alignment/</code></span>
+    <span>状态：✓ 已跑通（两组学习率对照）</span>
+  </div>
+</header>
+
+<section>
+<h2>0. 本组作业要回答什么</h2>
+
+<p>第 8 章用四步代数证明了一件漂亮的事：带 KL 正则的 RLHF 目标有闭式最优解，把这个解反代进 Bradley-Terry 模型，配分函数 $Z(x)$ 恰好被消掉，剩下一个可以直接对策略参数求导的 <code>logsigmoid</code>。整章的结论是——<strong>你不需要奖励模型，也不需要 RL 循环</strong>。</p>
+
+<p>推导是干净的，但跑起来完全是另一回事。这一组作业要回答的是三个非常具体的工程问题：</p>
+
+<ol>
+<li><strong>怎么确认自己真的在跑 DPO，而不是在跑一堆无意义的数？</strong>DPO 的损失依赖 $\pi_\theta$ 与 $\pi_{\text{ref}}$ 的对数比。如果参考模型接错了——比如它压根不是同一个模型、甚至不是同一个分词器——损失照样会下降，accuracy 照样会打印出一个漂亮的百分数，<strong>没有任何一处会报错</strong>。本组作业真的踩到了这个坑（第 2 节），并给出一个五秒钟就能做完的自检（第 3 节）。</li>
+<li><strong>DPO 跑不出信号时，第一个该动的旋钮是什么？</strong>答案不是模型规模、不是数据量、不是 $\beta$，而是<strong>学习率</strong>。第 4 节给出本机实测的两组对照：除 lr 外全部相同，一组几乎原地不动，一组 margin 涨了将近一个数量级。</li>
+<li><strong>教科书里的现象，一定会在你的实验里出现吗？</strong>第 8 章第 5 节讲了「概率位移」——DPO 常常把 chosen 和 rejected 的概率一起往下压。本组实验<strong>没有</strong>复现这个现象。第 5 节如实记录，并说明为什么不能据此推翻文献结论。</li>
+</ol>
+
+<div class="box key">
+<span class="box-title">本组实验的配置（实测记录）</span>
+基座 <code>HuggingFaceTB/SmolLM2-360M-Instruct</code>（policy 与 reference 同源），数据
+<code>argilla/ultrafeedback-binarized-preferences-cleaned</code> 取 4000 条，1 个 epoch，
+$\beta=0.1$，batch 2 × grad_accum 8，<code>max_length</code> 512，共 <strong>250 个优化步</strong>。
+两份配置文件除学习率外逐字相同：<code>dpo_smol360m.yaml</code>（lr 5e-6）与
+<code>dpo_smol360m_lr2e5.yaml</code>（lr 2e-5）。
+<br><br>
+硬件：RTX 5080，但由于另一个进程常驻占用，<strong>实际只有约 6.9 GiB 可用显存</strong>——
+这也是为什么基座是 360M 而不是上游默认的 OLMo-2-1B：DPO 要同时驻留 policy 和 reference 两份权重。
+</div>
+
+<p>这一组是全书最容易上手的实验：完全离线，不需要奖励模型服务，不需要 rollout 循环，一张消费级显卡就能在一小时量级内跑完两组对照。<strong>正因为它便宜，才值得把它跑到「每个数字都能解释」的程度</strong>——后面那些昂贵的在线 RL 实验，出问题时你没有这么多次重跑的机会。</p>
+</section>
+
+<section>
+<h2>1. 训练脚本在算什么：把第 8 章的推导对回代码</h2>
+
+<p>先把要观察的东西和第 8 章的公式一一对上，否则后面看指标只是在看一堆浮点数。</p>
+
+<p>DPO 的损失是</p>
+
+$$
+\mathcal{L}_{\text{DPO}}(\theta) = -\,\E_{(x,y_c,y_r)\sim\mathcal{D}}\left[\log\sigma\Big(\beta\log\frac{\pi_\theta(y_c\mid x)}{\pi_{\text{ref}}(y_c\mid x)} - \beta\log\frac{\pi_\theta(y_r\mid x)}{\pi_{\text{ref}}(y_r\mid x)}\Big)\right]
+$$
+
+<p>括号里那两项，就是第 8 章说的<strong>隐式奖励（implicit reward）</strong>：</p>
+
+$$
+\hat r_\theta(x,y) \;=\; \beta \log \frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}
+$$
+
+<p>训练脚本每个优化步打出来的五个数，全部是这个式子的直接函数：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>指标名</th><th>数学含义</th><th>怎么读</th></tr></thead>
+<tbody>
+<tr><td><code>chosen_rewards</code></td><td>$\hat r_\theta(x, y_c)$ 在 batch 上的均值</td><td>正数 = 策略比参考模型<strong>更</strong>愿意生成被偏好的回复</td></tr>
+<tr><td><code>rejected_rewards</code></td><td>$\hat r_\theta(x, y_r)$ 的均值</td><td>负数 = 策略在<strong>压低</strong>被拒绝的回复</td></tr>
+<tr><td><code>margins</code></td><td>上面两个之差</td><td>DPO 真正在最大化的量，应当单调上行</td></tr>
+<tr><td><code>accuracy</code></td><td>$\Pr[\hat r_\theta(x,y_c) &gt; \hat r_\theta(x,y_r)]$ 的经验估计</td><td><strong>唯一跨算法可比</strong>的指标；DPO / IPO / SimPO 的 loss 尺度完全不同，accuracy 可以直接比</td></tr>
+<tr><td><code>loss</code></td><td>$-\log\sigma(\text{margin})$ 的均值</td><td>随机基线是 $\log 2 \approx 0.6931$；<strong>贴着这个值就是没学到东西</strong></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>最后一行值得单独强调，因为它是本组作业最省时间的一条经验。$\sigma(0)=0.5$，所以当隐式奖励对 chosen 和 rejected 一视同仁时，损失恰好是 $-\log 0.5 = \log 2 \approx 0.6931$。<strong>DPO 的 loss 有一个天然的、有意义的参照点</strong>，这和 SFT 的交叉熵完全不同（SFT 的 loss 数值取决于词表大小和数据难度，没有绝对基线）。所以看 DPO 的 loss 时，你要问的不是「它有没有下降」，而是「<strong>它离 0.6931 有多远</strong>」。</p>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+把 <code>margins</code> 想成一根弹簧的伸长量，$\beta$ 是弹簧的刚度。$\beta$ 越大，同样的策略变化会被换算成越大的隐式奖励差，损失也就越早饱和到 0（$\sigma$ 进入平坦区，梯度趋近于 0）。这就是为什么 $\beta$ 和学习率会互相纠缠：<strong>它们在一定范围内是同一个旋钮的两种拧法</strong>。本组作业固定 $\beta=0.1$（第 8 章讲的常用取值），只扫学习率，就是为了不让两个耦合的量同时变化。
+</div>
+
+<h3>为什么这一组不需要奖励模型</h3>
+
+<p>对照 HW2：那一组要真的训一个 Bradley-Terry 奖励模型出来，然后（在完整 RLHF 流程里）还要用它去打分。这一组一个奖励模型都不训——第 8 章的推导告诉我们，<strong>策略自己就是奖励模型</strong>，$\hat r_\theta$ 是从 $\pi_\theta$ 和 $\pi_{\text{ref}}$ 里读出来的，不是学出来的。</p>
+
+<p>代价是：这个「奖励模型」只在 $\pi_{\text{ref}}$ 附近有意义。$\pi_\theta$ 一旦跑远，$\log$ 比值的绝对尺度就不再可信——这也是第 8 章第 9 节说「DAA 和在线 RL 的真正分水岭是数据是不是 on-policy」的根源。本组用的 UltraFeedback 是纯离线数据集，它的回复来自一堆和 SmolLM2 毫无关系的模型，<strong>off-policy 程度是未知且很可能很高的</strong>。看指标时请把这一点记在心里。</p>
+</section>
+
+<section>
+<h2>2. 上游代码 bug：参考模型会静默停在默认值</h2>
+
+<p>这是本组作业最值钱的一节。它不是「配置写错了」这种低级失误，而是一个<strong>在任何情况下都不会报错、日志里只有一行证据、算出来的所有指标都是垃圾但看起来完全正常</strong>的 bug。学会怎么发现它，比学会 DPO 的推导更能救你的项目。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+<strong>用 <code>--model_name X</code> 换基座模型，参考模型不会跟着换。</strong>
+它会静默停留在 <code>Config</code> 的默认值 <code>allenai/OLMo-2-0425-1B-SFT</code>——
+即使你换的模型跟它连分词器都不一样。而且 <code>train.py</code> <strong>根本没有 <code>--ref_model_name</code> 这个命令行参数</strong>，你无法从 CLI 修正它。
+</div>
+
+<h3>根因：<code>__post_init__</code> 跑得太早</h3>
+
+<p><code>direct_alignment/config.py</code> 里，参考模型的默认逻辑写在 dataclass 的 <code>__post_init__</code> 中：</p>
+
+<pre><code>def __post_init__(self):
+    if self.ref_model_name is None:
+        self.ref_model_name = self.model_name</code></pre>
+
+<p>意图很清楚：<em>「没指定参考模型，就用策略模型本身」</em>——这正是 DPO 的标准做法（从 SFT checkpoint 出发，$\pi_\theta$ 与 $\pi_{\text{ref}}$ 同源）。</p>
+
+<p>问题出在 <code>train.py::main_cli</code> 的覆盖顺序上，它是<strong>先构造 <code>Config()</code>，再用 <code>setattr</code> 逐项覆盖</strong>：</p>
+
+<pre><code>cfg = Config()                       # __post_init__ 在这里就跑完了，
+                                     # ref_model_name 被定死为默认的 OLMo-2-1B-SFT
+for key, value in vars(args).items():
+    if value is not None and key != "config":
+        setattr(cfg, key, value)     # 只改了 model_name，__post_init__ 不会重跑</code></pre>
+
+<p>Python 的 dataclass 只在 <code>__init__</code> 结束时调用一次 <code>__post_init__</code>。之后无论你怎么 <code>setattr</code>，那段「同步默认值」的逻辑都不会再执行。于是：</p>
+
+<ul>
+<li><code>Config()</code> 构造时，<code>model_name</code> 是默认的 <code>allenai/OLMo-2-0425-1B-SFT</code>，<code>ref_model_name</code> 是 <code>None</code> → <code>__post_init__</code> 把它设成 <code>allenai/OLMo-2-0425-1B-SFT</code>。</li>
+<li>然后 <code>setattr(cfg, "model_name", "HuggingFaceTB/SmolLM2-360M-Instruct")</code>。</li>
+<li>结果：<code>model_name</code> 是 SmolLM2-360M，<code>ref_model_name</code> 是 OLMo-2-1B。<strong>两个模型，两套分词器，两个词表。</strong></li>
+</ul>
+
+<h3>唯一的证据：日志里相邻的两行</h3>
+
+<p>本组实测复现了这个现象。命令行传 <code>--model_name</code> 那次运行的日志是：</p>
+
+<pre><code>Loading policy model: HuggingFaceTB/SmolLM2-360M-Instruct
+Loading reference model: allenai/OLMo-2-0425-1B-SFT     ← 没跟着改</code></pre>
+
+<p>这两行相隔不到一秒，中间还夹着权重加载的进度条。<strong>如果你不是抱着「我要确认参考模型是谁」的心态去看日志，几乎不可能注意到。</strong>而修正之后的运行，同样位置是这样的：</p>
+
+<pre><code>Loading policy model: HuggingFaceTB/SmolLM2-360M-Instruct
+Loading reference model: HuggingFaceTB/SmolLM2-360M-Instruct</code></pre>
+
+<h3>为什么它不会报错，但结果全是垃圾</h3>
+
+<p>DPO 需要计算 $\log \pi_\theta(y\mid x) - \log \pi_{\text{ref}}(y\mid x)$。两个模型的分词器不同，同一段文本会被切成<strong>长度不同、内容不同的 token 序列</strong>；即使实现上强行用 policy 的 token id 去喂 reference 模型，那些 id 在 reference 的词表里指向的也是完全无关的 token。算出来的 log-prob 是一个有确定数值、但没有任何语义的量。</p>
+
+<p>而 PyTorch 不会抱怨：shape 对得上（都是 <code>[batch, seq_len]</code>），dtype 对得上，减法照做，<code>logsigmoid</code> 照算，梯度照回传。<strong>那次错配运行最终打印出的 <code>Final accuracy: 62.50%</code> 是彻头彻尾的垃圾数据</strong>——而 62.5% 恰恰是一个「看起来在学习」的漂亮数字，比随机的 50% 高出一截，正好落在你会相信它的区间里。</p>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+这类 bug 的共同特征是：<strong>错误发生在语义层，而所有类型和形状约束都满足</strong>。深度学习框架能替你挡住维度不匹配，挡不住「你算的这个数根本不代表你以为的那个量」。防御方法只有两条：<strong>(1)</strong> 把每一个外部依赖（模型、分词器、数据集）的实际取值打印出来并亲自核对；<strong>(2)</strong> 找一个理论上必然成立的等式，在训练开始时验证它——对 DPO 来说就是下一节的「第 0 步全零」自检。
+</div>
+
+<h3>规避办法</h3>
+
+<p>换模型时<strong>一律走 YAML，并且把 <code>ref_model_name</code> 显式写死</strong>：</p>
+
+<pre><code># homework/hw4-dpo/dpo_smol360m.yaml
+# Model —— 两行必须一致
+model_name: HuggingFaceTB/SmolLM2-360M-Instruct
+ref_model_name: HuggingFaceTB/SmolLM2-360M-Instruct</code></pre>
+
+<p>为什么 YAML 这条路径是安全的？因为 <code>load_config</code> 走的是 <code>Config(**raw)</code>——所有字段在<strong>构造时</strong>就位，<code>__post_init__</code> 拿到的已经是正确的 <code>model_name</code>。也就是说，即使你在 YAML 里省掉 <code>ref_model_name</code>，默认同步逻辑也会正确生效。但本组的两份配置仍然把它显式写出来，理由是：<strong>显式写出来的东西会出现在日志和 diff 里，隐式推导出来的不会。</strong>这个 bug 本身就是「隐式默认值」的代价。</p>
+
+<p>顺带一提，这个坑值得提给上游。最小修复是把 <code>main_cli</code> 的覆盖顺序改成「先收集所有覆盖项，再一次性构造 <code>Config(**merged)</code>」，或者在 <code>setattr</code> 循环之后手动补一次同步。</p>
+</section>
+
+<section>
+<h2>3. 第 0 步自检：所有指标必须恰好为 0</h2>
+
+<p>上一节的 bug 提出了一个更一般的问题：<strong>有没有一个便宜的、必然成立的检查，能在训练开始的那一刻就告诉你「参考模型接对了」？</strong>对 DPO 来说有，而且它只需要看日志的第一行指标。</p>
+
+<p>训练刚开始时，策略模型还没被更新过，所以</p>
+
+$$
+\pi_\theta \;=\; \pi_{\text{ref}} \quad\Longrightarrow\quad \hat r_\theta(x,y) = \beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)} = \beta\log 1 = 0
+$$
+
+<p>注意这个 0 是<strong>逐样本、逐 token 精确成立</strong>的，不是「平均意义上接近 0」。分子分母是同一个模型在同一段输入上的同一次前向，两个 log-prob 逐项相等，相减恒为 0。于是第一个优化步打出来的指标必然是：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>指标</th><th>理论值</th><th>为什么</th></tr></thead>
+<tbody>
+<tr><td><code>chosen_rewards</code></td><td><strong>0.0</strong></td><td>$\beta\log 1$</td></tr>
+<tr><td><code>rejected_rewards</code></td><td><strong>0.0</strong></td><td>同上</td></tr>
+<tr><td><code>margins</code></td><td><strong>0.0</strong></td><td>$0 - 0$</td></tr>
+<tr><td><code>accuracy</code></td><td><strong>0.0</strong></td><td>判据是<em>严格</em>大于，而两边恰好相等，所以一条都不算命中</td></tr>
+<tr><td><code>loss</code></td><td>$\approx \log 2$</td><td>$-\log\sigma(0)$</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>本组实测：<strong>第 1 步的 <code>chosen_rewards</code> / <code>rejected_rewards</code> / <code>margins</code> / <code>accuracy</code> 全是 0.0</strong>。这就是参考模型接对了的证明。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<strong>第 0 步全零，是 DPO 实现正确性最便宜的一个断言。</strong>它同时排除了一大批错误：参考模型加载错了、参考模型被误设成 <code>train()</code> 模式、参考模型的权重被优化器意外更新、log-prob 的 mask 对不齐、prompt 与 completion 的边界算错、dropout 没关（两次前向随机性不同，差值不会恰好为 0）。
+<br><br>
+上一节那次参考模型错配的运行，<strong>这个自检直接就通不过</strong>——两个不同的模型算出的 log-prob 不可能逐项相等。也就是说，如果当初先看了这一行，那次运行的三十多分钟本可以在第一秒就被省下来。
+</div>
+
+<h3><code>accuracy</code> 为什么是 0 而不是 0.5</h3>
+
+<p>这一点第一次看会觉得别扭，值得说清楚。直觉上「两边完全一样」应该对应 50% 的准确率（相当于抛硬币）。但代码里的判据是严格不等式 <code>chosen_reward &gt; rejected_reward</code>，在恰好相等时返回 <code>False</code>。所以初始 accuracy 是 0.0，不是 0.5。</p>
+
+<p>这带来一个读图上的注意事项：<strong>DPO 的 accuracy 曲线不是从 0.5 起步的，而是从 0 起步、然后迅速爬到 0.5 附近再继续走。</strong>如果你按「50% 是随机基线」的心态去看前几十步，会误以为模型在往反方向学。本组两组实验的首 25 步平均 accuracy 分别是 0.287 和 0.245，都低于 0.5——这不是学坏了，主要是初始那个 0 还没被后面的步数稀释掉，同时早期的隐式奖励差本身也很小、符号随机。</p>
+
+<h3>把自检做成流程的一部分</h3>
+
+<p>建议每次启动 DPO 训练后，做完下面三件事再去干别的：</p>
+
+<ol>
+<li><strong>核对两行加载日志</strong>：policy 和 reference 的模型 id 是不是你要的那两个。</li>
+<li><strong>核对第 1 步指标</strong>：四个奖励类指标是不是恰好 0.0，loss 是不是在 $\log 2$ 附近。</li>
+<li><strong>核对配置回显</strong>：脚本会打印 Model / Loss / Beta / Dataset / Samples / Batch size / Learning rate / Epochs，以及学习率调度的步数与 warmup 步数。这些是你后面解释曲线形状时要用的——本组的有效 batch 是 2 × 8 = 16，总共 250 个优化步，<code>warmup_ratio</code> 为 0.1，于是「首段指标普遍疲软」有一部分原因就是学习率还在爬坡。</li>
+</ol>
+
+<p>三步加起来不到一分钟，但它挡住的是「训练三小时后才发现数据是假的」这一类损失。</p>
+</section>
+
+<section>
+<h2>4. 学习率对照：照抄别人的 lr 是 DAA 实验里最常见的失败原因</h2>
+
+<p>本组跑了两次训练，两份 YAML 除学习率外<strong>逐字相同</strong>：同一个基座、同一批 4000 条 UltraFeedback、同一个 $\beta$、同一个 batch 配置、同一个种子、同样的 250 个优化步。唯一的差别是 <code>learning_rate</code> 从 <code>5.0e-6</code> 变成 <code>2.0e-5</code>（4 倍）。</p>
+
+<h3>实测数据</h3>
+
+<p>下面是首 25 步与末 25 步的指标均值（取段均值而不是单点，是为了避免被 batch 噪声带偏；本组 batch 只有 16 条，单步指标抖得很厉害）：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>lr=5e-6 首25步</th><th>lr=5e-6 末25步</th><th>lr=2e-5 首25步</th><th>lr=2e-5 末25步</th></tr></thead>
+<tbody>
+<tr><td>loss</td><td>0.6968</td><td>0.6835</td><td>0.7003</td><td><strong>0.6222</strong></td></tr>
+<tr><td>accuracy</td><td>0.287</td><td>0.330</td><td>0.245</td><td><strong>0.537</strong></td></tr>
+<tr><td>margin</td><td>−0.00016</td><td>+0.02832</td><td>−0.00809</td><td><strong>+0.20306</strong></td></tr>
+<tr><td>chosen_rewards</td><td>−0.00581</td><td>+0.03286</td><td>−0.00607</td><td><strong>+0.20895</strong></td></tr>
+<tr><td>rejected_rewards</td><td>−0.00566</td><td>+0.00455</td><td>+0.00203</td><td>+0.00583</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>补充一个整体范围：<strong>lr=5e-6 那组的 loss 全程在 0.6353–0.7539 之间，均值贴着 $\ln 2 = 0.6931$。</strong></p>
+
+<h3>怎么读这张表</h3>
+
+<p><strong>第一列和第三列几乎一样，第二列和第四列差了一个数量级。</strong>这就是全部结论。</p>
+
+<p>两组的起点是同一个地方（都在 0 附近微微抖动，符号随机——这正是第 3 节说的「初始隐式奖励为 0，早期只有噪声」）。跑完 250 步之后：</p>
+
+<ul>
+<li><strong>lr=5e-6</strong>：margin 从 −0.00016 挪到 +0.02832。方向是对的，但幅度小到几乎可以被当作噪声。loss 从 0.6968 降到 0.6835——如果你只盯着 loss，会觉得「在下降啊，挺好」，但它离随机基线 0.6931 还很近，而全程 loss 在 0.6353–0.7539 之间摆动，这个摆幅<strong>远大于</strong>首末两段之间的差值。<strong>这条曲线的信息量约等于零。</strong></li>
+<li><strong>lr=2e-5</strong>：margin 到 +0.20306，和 lr=5e-6 组末段的 +0.02832 完全不在一个量级；accuracy 越过 0.5 达到 0.537；loss 降到 0.6222，明显跌破了 $\ln 2$。三个指标<strong>同时、一致地</strong>指向同一个方向，这才叫学到了东西。</li>
+</ul>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<strong>在这个实验里，决定成败的变量是学习率，不是模型规模。</strong>上游 <code>configs/dpo.yaml</code> 给 OLMo-2-1B 用的是 5e-6；把同样的值原样搬到 360M 上，模型几乎不动。提到 2e-5 之后，同一个 360M 模型立刻显出信号。
+<br><br>
+换句话说：<strong>照抄别人的学习率，是 DAA 实验里最常见的失败原因。</strong>而它的失败方式特别阴险——不崩溃、不报错、loss 甚至在缓慢下降，只是什么都没学到。
+</div>
+
+<h3>为什么会这样：DPO 的学习率不是「越小越稳」</h3>
+
+<p>第 8 章讲过一段历史：2023 年秋天 Zephyr-$\beta$ 和 Tülu 2 把 DPO 跑通的关键发现，是<strong>学习率要低到反常识的程度</strong>（相对 SFT 而言，常见量级是 5e-7 到 5e-6）。这条经验被广泛传播，于是很多人形成了一个错误推论：<em>「DPO 的学习率越小越安全」</em>。</p>
+
+<p>本组的实验说明这个推论是错的。正确的表述是：<strong>DPO 的合适学习率区间比 SFT 低一到两个数量级，但它仍然是一个「区间」，有下界</strong>。低于下界的后果不是「训得慢一点」，而是在你能负担的步数内<strong>根本走不出噪声</strong>——250 步 × 有效 batch 16 = 4000 条样本，如果每一步的更新量都小到被梯度噪声淹没，跑再多步也只是随机游走。</p>
+
+<p>而这个区间的位置<strong>依赖模型规模</strong>。粗略的直觉是：参数越少，同样的学习率带来的函数空间移动越小（也越不容易被少数几个方向主导），所以小模型通常需要更大的学习率。上游默认值是给 1B 模型调的，360M 比它小了三倍不止，需要更大的 lr 是完全合理的。</p>
+
+<div class="box tip">
+<span class="box-title">实践建议</span>
+换任何一个新的（模型，数据集）组合时，<strong>先用最小可行配置扫 3–4 个学习率，扫完再谈别的</strong>。判据不是 loss，而是：<code>margins</code> 是否明显脱离 0、<code>accuracy</code> 是否越过 0.5、<code>loss</code> 是否明显跌破 $\ln 2$。三者中有两个不满足，就说明这个 lr 不在可用区间里，别急着去调 $\beta$、换损失函数或加数据。
+<br><br>
+反过来，学习率过大的信号也很好认：margin 涨得非常快然后 accuracy 掉头、生成的样本开始复读或坍缩。<strong>先找到「有信号」的下界，再往上试到「开始不稳」的上界，取中间。</strong>
+</div>
+
+<h3>一个方法论上的注记</h3>
+
+<p>这张表之所以有说服力，是因为它是<strong>受控对照</strong>：两组除了一个变量之外完全相同，连随机种子都一样。如果你在换 lr 的同时还换了数据量或 $\beta$，得到的差异就无法归因。做实验时的纪律是：<strong>一次只动一个旋钮，并且把「没动的那些」也写进记录里</strong>——后者同样重要，因为半年后回看时，你需要知道当时的 $\beta$ 是多少才能复现。</p>
+</section>
+
+<section>
+<h2>5. 关于概率位移：本次实验没有复现</h2>
+
+<p>第 8 章第 5 节讲了 DPO 最著名的一个「隐藏的坑」——<strong>概率位移（likelihood displacement）</strong>：训练过程中 margin 在稳定上升，但把 chosen 和 rejected 拆开看会发现，<strong>两者的绝对概率是一起往下掉的</strong>，只是 rejected 掉得更快。也就是说，模型并没有变得更愿意生成好回复，它只是变得更不愿意生成坏回复——同时把概率质量泄漏到了第三方的、你没在数据里见过的输出上。这也是 DPO 训练常见的样本坍缩、复读、答非所问的一个来源。</p>
+
+<p>这个现象是 DAA 文献里被反复讨论的，也是第 8 章反复叮嘱「<strong>必须把 <code>chosen_rewards</code> 和 <code>rejected_rewards</code> 分开看，只看 margin 永远发现不了</strong>」的原因。</p>
+
+<h3>本组的观察</h3>
+
+<p>本组的两次运行<strong>都没有出现这个现象</strong>。以信号明确的 lr=2e-5 组为例：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>指标</th><th>首 25 步</th><th>末 25 步</th><th>方向</th></tr></thead>
+<tbody>
+<tr><td><code>chosen_rewards</code></td><td>−0.00607</td><td>+0.20895</td><td>大幅<strong>上升</strong></td></tr>
+<tr><td><code>rejected_rewards</code></td><td>+0.00203</td><td>+0.00583</td><td>基本<strong>不动</strong></td></tr>
+</tbody>
+</table>
+</div>
+
+<p>把它翻译回概率语言：$\hat r_\theta(x,y) = \beta\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)}$，所以 <code>chosen_rewards</code> 为正就意味着 $\pi_\theta(y_c\mid x) &gt; \pi_{\text{ref}}(y_c\mid x)$——<strong>被偏好回复的概率是升上去的，不是掉下来的</strong>。而 rejected 那一侧几乎原地不动，既没被明显压低，也没上升。</p>
+
+<p>换句话说，本次的 margin 增长<strong>几乎全部由 chosen 一侧贡献</strong>。这和教科书里那张「两条线一起向下、间距慢慢拉开」的经典示意图，形状完全不同。</p>
+
+<div class="box warn">
+<span class="box-title">注意：不要据此推翻文献结论</span>
+这是一次<strong>样本量很小</strong>的实验：360M 参数、4000 条样本、1 个 epoch、250 个优化步、单一随机种子、单一数据集。而且 UltraFeedback 是纯离线数据，它的 chosen/rejected 回复来自一批和 SmolLM2 完全无关的模型，<strong>相对当前策略的 off-policy 程度未知</strong>——而概率位移的强度恰恰和「偏好对里的回复离当前策略有多远」高度相关。
+<br><br>
+所以正确的结论是：<strong>「在本组的这个具体设置下没有观察到概率位移」</strong>，而不是「概率位移不存在」或「文献说错了」。要真正检验这件事，至少需要多个种子、多个模型规模、以及在训练更长时间之后再看。
+</div>
+
+<h3>那这一节的教学价值在哪？</h3>
+
+<p>恰恰在于「预期落空」本身。它同时说明了三件事：</p>
+
+<ol>
+<li><strong>指标必须自己看，不能靠背结论。</strong>如果本组直接照抄「DPO 会把两边一起压低」写进报告，那就是编造——数据明明不是这样。做实验的纪律是：<em>先记录看到的，再解释看到的</em>，而不是<em>先有结论，再从数据里找支持</em>。</li>
+<li><strong>「拆开看 chosen 和 rejected」这个方法论是无条件正确的，即使结论是「没事发生」。</strong>本组之所以能确定地说「没有位移」，正是因为一直分开记录着这两个数。如果只记 margin，这一节根本写不出来——margin 从 −0.00809 涨到 +0.20306，两种截然不同的机制会给出<strong>完全一样</strong>的 margin 曲线。</li>
+<li><strong>小规模实验的结论边界要写清楚。</strong>一个诚实的实验报告，负结果和正结果一样有价值，但必须同时给出它的适用范围。这不是学术客套，是防止半年后的自己（或同事）拿着这条结论去指导一个 8B 模型的训练。</li>
+</ol>
+
+<div class="box tip">
+<span class="box-title">值得自己补的一个实验</span>
+真正要判定有没有概率位移，看隐式奖励其实是<strong>间接</strong>的——它只告诉你 $\pi_\theta$ 相对 $\pi_{\text{ref}}$ 的变化。更直接的做法是<strong>把 $\log \pi_\theta(y_c\mid x)$ 和 $\log\pi_\theta(y_r\mid x)$ 的绝对值也记下来</strong>（参考实现里已经算过这两个量，只是没有单独 log 出来），然后画两条绝对 log-prob 曲线。
+<br><br>
+如果两条绝对曲线一起往下走，那就是标准的位移；如果 chosen 那条是平的或往上的，就像本组这样，那 margin 的增长就是「正当」的。这是一个改动量很小、但能显著提升实验说服力的练习。
+</div>
+</section>
+
+<section>
+<h2>6. 怎么跑，以及怎么把指标留下来</h2>
+
+<h3>基本命令</h3>
+
+<p>两份配置各跑一次，基本形式是：</p>
+
+<pre><code>python -m direct_alignment.train --config homework/hw4-dpo/dpo_smol360m.yaml
+python -m direct_alignment.train --config homework/hw4-dpo/dpo_smol360m_lr2e5.yaml</code></pre>
+
+<p>前提是 <code>direct_alignment</code> 包可导入：先在 <code>_src/code/</code> 下 <code>uv sync</code>，然后要么在该目录下运行（配置用相对该目录能解析到的路径），要么从仓库根目录运行并设置 <code>PYTHONPATH=_src/code</code>。上游 README 推荐的写法是 <code>uv run python -m direct_alignment.train ...</code>。</p>
+
+<div class="box warn">
+<span class="box-title">环境坑（本机实测）</span>
+上游 <code>code/pyproject.toml</code> 给 x86_64 Linux 钉的是 <strong>cu126</strong> 轮子，<code>uv sync</code> 装出来的 <code>torch 2.13.0+cu126</code> 的 <code>get_arch_list()</code> 里<strong>不含 <code>sm_120</code></strong>。RTX 5080 是 Blackwell（compute capability 12.0），运行时会报
+<code>CUDA error: no kernel image is available for execution on the device</code>。
+<br><br>
+特别阴险的是 <code>torch.cuda.is_available()</code> 返回 <strong>True</strong>、<code>device_count()</code> 也正常，<strong>只有真正启动 kernel 时才失败</strong>。定位方法是比对 <code>torch.cuda.get_device_capability(0)</code> 与 <code>torch.cuda.get_arch_list()</code>。修复：
+<pre><code>uv pip install --index-url https://download.pytorch.org/whl/cu128 \
+    --reinstall-package torch torch</code></pre>
+注意 <code>--reinstall-package</code> 不能省——不带它时 uv 会认为「torch 已满足需求」而跳过（输出 <code>Checked 1 package</code>）。装完是 <code>torch 2.11.0+cu128</code>，<code>get_arch_list()</code> 含 <code>sm_120</code>。
+</div>
+
+<h3>问题：逐步指标只进 wandb</h3>
+
+<p>上游 <code>train.py</code> 的每一个优化步都会调 <code>wandb.log(step_metrics, step=global_step)</code>，而<strong>控制台只在训练结束时打印最终的 loss 和 accuracy</strong>。这带来一个两难：</p>
+
+<ul>
+<li>开 wandb → 要联网、要账号、要项目，而且离线复盘时数据不在本地仓库里。</li>
+<li>关 wandb（<code>WANDB_MODE=disabled</code> 或 <code>wandb_project: null</code>）→ 逐步指标<strong>直接消失</strong>，你只剩下两个终值。</li>
+</ul>
+
+<p>而本组第 4 节那张对照表——首 25 步 / 末 25 步的五个指标均值——<strong>没有逐步曲线是根本做不出来的</strong>。</p>
+
+<h3>解法：<code>homework/tools/run_with_metrics.py</code></h3>
+
+<p>这个包装器在<strong>不改动上游任何一行代码</strong>的前提下，把 <code>wandb.log</code> 换成一个「先落盘、再转发」的版本，于是关掉 wandb 也能拿到完整的逐步指标 JSONL。用法：</p>
+
+<pre><code>METRICS_JSONL=homework/hw4-dpo/logs/metrics_dpo_360m_lr2e5.jsonl \
+WANDB_MODE=disabled \
+python homework/tools/run_with_metrics.py direct_alignment.train \
+    --config homework/hw4-dpo/dpo_smol360m_lr2e5.yaml</code></pre>
+
+<p>它等价于 <code>python -m direct_alignment.train --config ...</code>，只是多了一份落盘的指标——本组 <code>logs/</code> 目录下那两份 <code>metrics_dpo_360m*.jsonl</code> 就是这么来的。核心只有三件事：</p>
+
+<pre><code>def logging_shim(data=None, step=None, **kwargs):
+    if isinstance(data, dict):
+        record = {}
+        for key, value in data.items():
+            if isinstance(value, bool):
+                record[key] = value
+            elif isinstance(value, (int, float)):
+                record[key] = float(value)
+        if step is not None:
+            record["_step"] = step
+        if record:
+            sink.write(json.dumps(record) + "\n")
+    return current_log(data, step=step, **kwargs)   # 原样转发</code></pre>
+
+<p>然后用 <code>runpy.run_module(module, run_name="__main__", alter_sys=True)</code> 启动目标模块——所以对被包装的脚本来说，它就是被 <code>python -m</code> 正常启动的，<code>argparse</code>、<code>__name__ == "__main__"</code> 全都照常工作。</p>
+
+<div class="box pitfall">
+<span class="box-title">这里有个必须绕过的坑</span>
+<strong>补丁必须包住 <code>wandb.init</code>，而不能只在导入后打一次。</strong>因为 <code>wandb.init()</code> 会把模块级的 <code>wandb.log</code> <strong>重新绑定</strong>到本次 run 上，此前打的补丁会被直接覆盖掉——训练照跑，JSONL 却是空的，而且没有任何报错。
+<br><br>
+所以包装器的写法是：先替换 <code>wandb.init</code> 本身，等它返回之后再把 <code>log</code> 的补丁装上去。
+<pre><code>original_init = wandb.init
+
+def init_shim(*args, **kwargs):
+    run = original_init(*args, **kwargs)
+    install_log_shim()          # init 之后再打补丁
+    return run
+
+wandb.init = init_shim
+install_log_shim()              # 兼容压根不调用 init 的脚本</code></pre>
+<code>install_log_shim</code> 里还有一个 <code>_is_metrics_shim</code> 标记用于幂等，避免重复包装导致每条指标被写多次。
+</div>
+
+<h3>JSONL 长什么样</h3>
+
+<p>每行是一个 <code>wandb.log</code> 调用的扁平快照，字段就是上游 <code>step_metrics</code> 的键：<code>chosen_rewards</code>、<code>rejected_rewards</code>、<code>margins</code>、<code>accuracy</code>、<code>loss</code>、<code>grad_norm</code>、<code>learning_rate</code>、<code>epoch</code>、<code>hours_elapsed</code>，外加包装器补上的 <code>_step</code>。</p>
+
+<p>拿到这份文件之后，第 4 节那张表就是几行 pandas 或几行 <code>jq</code> 的事。<strong>建议把「跑训练」和「算统计」彻底分开</strong>：训练只负责把原始逐步记录落盘，所有的聚合、切段、画图都在事后做。这样你换一种聚合方式（比如改成滑动窗口而不是首尾各 25 步）时不需要重跑三十分钟的训练。</p>
+
+<p>同一个包装器对本仓库的其它几组作业同样适用——HW3、HW5、HW6 的上游脚本用的是同一套 wandb 日志约定。</p>
+</section>
+
+<section>
+<h2>7. 自选消融</h2>
+
+<p>下面四组都建立在同一个前提上：<strong>先把学习率调到有信号的区间</strong>（第 4 节），否则任何消融都只是在比较两堆噪声。本组的经验是，在 SmolLM2-360M-Instruct + 4000 条 UltraFeedback 这个设置下，lr=2e-5 是有信号的。</p>
+
+<h3>消融一：换损失函数</h3>
+
+<p>把数据和模型完全固定，只改 <code>--loss</code>：</p>
+
+<pre><code>python -m direct_alignment.train --config homework/hw4-dpo/dpo_smol360m_lr2e5.yaml --loss ipo
+python -m direct_alignment.train --config homework/hw4-dpo/dpo_smol360m_lr2e5.yaml --loss simpo
+python -m direct_alignment.train --config homework/hw4-dpo/dpo_smol360m_lr2e5.yaml --loss orpo</code></pre>
+
+<div class="box tip">
+<span class="box-title">为什么这里可以放心用命令行覆盖</span>
+第 2 节说「换模型时一律走 YAML」，但<strong>换损失函数用 <code>--loss</code> 是安全的</strong>——因为 <code>--config</code> 这条路径已经用正确的 <code>model_name</code> 触发过 <code>__post_init__</code> 了，<code>ref_model_name</code> 此时已经是对的，后面的 <code>setattr</code> 只动 <code>loss</code>，不会破坏这个不变量。
+<br><br>
+一般规律：<strong>只有那些「会被 <code>__post_init__</code> 用来推导其它字段」的参数，才不能用命令行覆盖。</strong>在这份代码里就是 <code>model_name</code> 一个。
+</div>
+
+<p>读结果时的三个注意点：</p>
+
+<ul>
+<li><strong>不要跨算法比 loss 的绝对值。</strong>IPO 的目标是把 margin 推到 $\frac{1}{2\beta}$（$\beta=0.1$ 时是 5.0）而不是推到无穷，它的 loss 是平方误差形式，和 DPO 的 <code>logsigmoid</code> 完全不在一个尺度上。<strong>跨算法唯一可比的是 <code>accuracy</code></strong>，其次是 margin 的走势形状。</li>
+<li><strong>SimPO 和 ORPO 需要单独调 lr。</strong>上游配置给它们的学习率明显更低（SimPO 8e-7、ORPO 1e-6，对比 DPO 的 5e-6），所以直接套用本组的 2e-5 大概率会炸。这两个损失在上游被明确标记为「仍然噪声较大、需要进一步验证」（见 <code>direct_alignment/ORPO_SIMPO.md</code>），把它们调出信号本身就是一个有价值的练习。</li>
+<li><strong>SimPO / ORPO 不需要参考模型</strong>，显存占用会明显低于 DPO。如果你的卡装不下两份权重，这是一条出路——但代价是失去了第 3 节那个「第 0 步全零」的自检（没有 $\pi_{\text{ref}}$ 就没有这个恒等式）。</li>
+</ul>
+
+<h3>消融二：扫 $\beta$</h3>
+
+<p>固定 lr，改 <code>beta</code>（比如 0.05 / 0.1 / 0.3 / 1.0）。$\beta$ 在 DPO 里同时扮演两个角色：</p>
+
+<ol>
+<li><strong>KL 正则强度</strong>——$\beta$ 越大，$\pi_\theta$ 被拉得离 $\pi_{\text{ref}}$ 越近。</li>
+<li><strong>隐式奖励的尺度</strong>——$\hat r = \beta\log(\cdot)$，$\beta$ 越大，同样的策略变化被换算成越大的奖励差，<code>logsigmoid</code> 越早饱和、梯度越早消失。</li>
+</ol>
+
+<p>所以 $\beta$ 的效果不是单调的：太小 → 正则太弱、容易学坏；太大 → 梯度早早饱和、看起来「很稳」但学不动。<strong>观察目标是 margin 的饱和位置</strong>，而不是 margin 的绝对值（它本身就正比于 $\beta$，不同 $\beta$ 之间直接比大小没有意义）。记录时请把 <code>margins</code> 除以 $\beta$ 之后再比较。</p>
+
+<h3>消融三：扫 <code>max_length</code></h3>
+
+<p>本组用的是 512。改成 256 / 1024 观察两件事：</p>
+
+<ul>
+<li><strong>显存与速度</strong>：注意力是二次的，长度翻倍时峰值显存的增长会比线性快。这一组在 6.9 GiB 的预算下很容易撞到 OOM，是个很好的显存直觉练习。</li>
+<li><strong>截断带来的偏置</strong>：配置里的 <code>truncation_mode: keep_end</code> 意味着超长样本从左边截、保住回复尾部。UltraFeedback 里 chosen 回复往往<strong>更长</strong>，所以 <code>max_length</code> 偏小会不成比例地砍掉 chosen 的内容——这是一个可能污染结论的系统性偏置。如果 512 → 1024 让 margin 明显变化，说明你之前测到的一部分「偏好信号」其实是「长度截断信号」。</li>
+</ul>
+
+<h3>消融四：改数据，而不是改损失</h3>
+
+<p>把损失固定成 DPO，只改 <code>max_samples</code>（1000 / 4000 / 全量）或整个偏好数据集。第 8 章反复强调的一条经验是：<strong>数据通常压倒各种 DPO 类目标之间的小差别。</strong>如果你观察到「换数据量带来的差异 &gt; 在 DPO/IPO/ORPO 之间切换带来的差异」，那你就亲手复现了这条经验——而这几乎肯定会发生。</p>
+
+<p>做这一组时特别注意<strong>把「步数」和「数据量」解耦</strong>：<code>max_samples</code> 翻倍会让优化步数也翻倍，于是你其实同时改了两个变量。想干净地归因，就固定总步数、只改数据来源。</p>
+</section>
+
+<section>
+<h2>本组小结</h2>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>问题</th><th>本组的答案</th></tr></thead>
+<tbody>
+<tr><td>参考模型接对了吗？</td><td>看第 1 个优化步：<code>chosen_rewards</code> / <code>rejected_rewards</code> / <code>margins</code> / <code>accuracy</code> 必须<strong>恰好为 0</strong>。不为 0 就别往下跑。</td></tr>
+<tr><td>DPO 跑不动，先动哪个旋钮？</td><td><strong>学习率。</strong>本组实测：同样的 360M 模型、同样的数据，lr 从 5e-6 提到 2e-5，末段 margin 从 +0.02832 变成 +0.20306。</td></tr>
+<tr><td>只看 loss 够吗？</td><td>不够。lr=5e-6 那组的 loss 全程在 0.6353–0.7539，均值贴着 $\ln 2$——「看起来在训练」，其实几乎没学到东西。</td></tr>
+<tr><td>margin 上升就是好事吗？</td><td>必须拆开看 chosen 和 rejected。本组的 margin 增长几乎全部来自 chosen 上升（+0.20895），rejected 基本不动。</td></tr>
+<tr><td>指标怎么落盘？</td><td>上游逐步指标只进 wandb。用 <code>homework/tools/run_with_metrics.py</code> 包一层，<code>WANDB_MODE=disabled</code> 也能拿到完整 JSONL。</td></tr>
+<tr><td>换基座模型要注意什么？</td><td><strong>一律走 YAML 并显式写死 <code>ref_model_name</code></strong>。命令行 <code>--model_name</code> 不会带动参考模型（第 2 节）。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>交付物清单</h3>
+
+<ul>
+<li>两份配置文件（或你自己扫出来的更多份），以及每一份对应的完整日志。</li>
+<li>每次运行的逐步指标 JSONL（<code>METRICS_JSONL=...</code>）。</li>
+<li>一张对照表：至少包含 loss / accuracy / margins / chosen_rewards / rejected_rewards 的首段与末段均值。<strong>五个指标缺一不可</strong>——少了 chosen/rejected 的拆分，这张表就回答不了「margin 是怎么涨上去的」。</li>
+<li>第 1 步的原始指标行，用来证明参考模型接对了。</li>
+<li>一段文字说明：你观察到的现象里，哪些和第 8 章讲的一致，哪些不一致，以及你认为不一致的原因是什么。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="../hw3-pg/"><span class="dir">← 上一页</span>HW3 · 策略梯度（GRPO）</a>
+  <a class="nxt" href="../hw5-rs/"><span class="dir">下一页 →</span>HW5 · 拒绝采样</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

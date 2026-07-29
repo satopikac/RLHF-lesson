@@ -1,0 +1,137 @@
+<frozen runpy>:128: RuntimeWarning: 'reward_models.train_preference_rm' found in sys.modules after import of package 'reward_models', but prior to execution of 'reward_models.train_preference_rm'; this may result in unpredictable behaviour
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+Building preference dataset with 2000 pairs...
+Dataset size: 2000 pairs
+Train size: 1800 pairs
+Validation size: 200 pairs
+Loading model: HuggingFaceTB/SmolLM2-135M
+Loading weights:   0%|          | 0/272 [00:00<?, ?it/s]Loading weights: 100%|██████████| 272/272 [00:00<00:00, 10331.73it/s]
+Trainable parameters: 134.52M
+LR scheduler: linear_decay | total optimizer steps: 113 | warmup steps: 11
+Epoch 0 step 1 | loss 0.9846 | acc 0.375
+Epoch 0 step 2 | loss 0.7114 | acc 0.625
+Epoch 0 step 3 | loss 0.7988 | acc 0.438
+Epoch 0 step 4 | loss 0.8472 | acc 0.250
+Epoch 0 step 5 | loss 0.8105 | acc 0.375
+Epoch 0 step 6 | loss 0.8538 | acc 0.562
+Epoch 0 step 7 | loss 0.8159 | acc 0.625
+Epoch 0 step 8 | loss 0.8052 | acc 0.438
+Epoch 0 step 9 | loss 0.8745 | acc 0.500
+Epoch 0 step 10 | loss 0.7505 | acc 0.438
+Epoch 0 step 11 | loss 0.9331 | acc 0.312
+Epoch 0 step 12 | loss 0.9404 | acc 0.312
+Epoch 0 step 13 | loss 0.6941 | acc 0.438
+Epoch 0 step 14 | loss 0.8311 | acc 0.375
+Epoch 0 step 15 | loss 0.7686 | acc 0.375
+Epoch 0 step 16 | loss 0.8706 | acc 0.375
+Epoch 0 step 17 | loss 0.7617 | acc 0.375
+Epoch 0 step 18 | loss 0.8862 | acc 0.375
+Epoch 0 step 19 | loss 0.8569 | acc 0.562
+Epoch 0 step 20 | loss 0.8147 | acc 0.438
+Epoch 0 step 21 | loss 0.5952 | acc 0.625
+Epoch 0 step 22 | loss 0.7837 | acc 0.438
+Epoch 0 step 23 | loss 0.6255 | acc 0.625
+Epoch 0 step 24 | loss 0.7681 | acc 0.500
+Epoch 0 step 25 | loss 0.8562 | acc 0.562
+Eval step 25 | Val Loss: 0.7575 | Val Accuracy: 0.435 | Val Margin: -0.0102
+Epoch 0 step 26 | loss 0.6050 | acc 0.562
+Epoch 0 step 27 | loss 0.6814 | acc 0.375
+Epoch 0 step 28 | loss 0.8203 | acc 0.562
+Epoch 0 step 29 | loss 0.7173 | acc 0.375
+Epoch 0 step 30 | loss 0.8384 | acc 0.500
+Epoch 0 step 31 | loss 0.8213 | acc 0.562
+Epoch 0 step 32 | loss 0.8433 | acc 0.312
+Epoch 0 step 33 | loss 0.7710 | acc 0.250
+Epoch 0 step 34 | loss 0.7134 | acc 0.438
+Epoch 0 step 35 | loss 0.6418 | acc 0.562
+Epoch 0 step 36 | loss 0.8105 | acc 0.500
+Epoch 0 step 37 | loss 0.7627 | acc 0.500
+Epoch 0 step 38 | loss 0.7224 | acc 0.500
+Epoch 0 step 39 | loss 0.8994 | acc 0.250
+Epoch 0 step 40 | loss 0.8564 | acc 0.438
+Epoch 0 step 41 | loss 0.9629 | acc 0.438
+Epoch 0 step 42 | loss 0.8101 | acc 0.438
+Epoch 0 step 43 | loss 0.6606 | acc 0.500
+Epoch 0 step 44 | loss 0.6211 | acc 0.562
+Epoch 0 step 45 | loss 0.6465 | acc 0.688
+Epoch 0 step 46 | loss 0.8921 | acc 0.375
+Epoch 0 step 47 | loss 0.7324 | acc 0.500
+Epoch 0 step 48 | loss 0.6812 | acc 0.375
+Epoch 0 step 49 | loss 0.8901 | acc 0.250
+Epoch 0 step 50 | loss 0.7197 | acc 0.562
+Eval step 50 | Val Loss: 0.7434 | Val Accuracy: 0.465 | Val Margin: 0.0143
+Epoch 0 step 51 | loss 0.6653 | acc 0.562
+Epoch 0 step 52 | loss 0.8062 | acc 0.500
+Epoch 0 step 53 | loss 0.8394 | acc 0.438
+Epoch 0 step 54 | loss 0.6467 | acc 0.688
+Epoch 0 step 55 | loss 0.8774 | acc 0.438
+Epoch 0 step 56 | loss 0.7886 | acc 0.562
+Epoch 0 step 57 | loss 0.8418 | acc 0.438
+Epoch 0 step 58 | loss 0.7112 | acc 0.312
+Epoch 0 step 59 | loss 0.6343 | acc 0.500
+Epoch 0 step 60 | loss 0.6941 | acc 0.375
+Epoch 0 step 61 | loss 0.9043 | acc 0.312
+Epoch 0 step 62 | loss 0.8250 | acc 0.438
+Epoch 0 step 63 | loss 0.7720 | acc 0.438
+Epoch 0 step 64 | loss 0.6743 | acc 0.438
+Epoch 0 step 65 | loss 0.6853 | acc 0.500
+Epoch 0 step 66 | loss 0.7305 | acc 0.438
+Epoch 0 step 67 | loss 0.8438 | acc 0.438
+Epoch 0 step 68 | loss 0.7192 | acc 0.500
+Epoch 0 step 69 | loss 0.7358 | acc 0.562
+Epoch 0 step 70 | loss 0.7334 | acc 0.375
+Epoch 0 step 71 | loss 0.7310 | acc 0.438
+Epoch 0 step 72 | loss 0.6472 | acc 0.562
+Epoch 0 step 73 | loss 0.7271 | acc 0.312
+Epoch 0 step 74 | loss 0.7778 | acc 0.438
+Epoch 0 step 75 | loss 0.7090 | acc 0.438
+Eval step 75 | Val Loss: 0.7358 | Val Accuracy: 0.490 | Val Margin: 0.0280
+Epoch 0 step 76 | loss 0.7432 | acc 0.500
+Epoch 0 step 77 | loss 0.6819 | acc 0.375
+Epoch 0 step 78 | loss 0.7539 | acc 0.188
+Epoch 0 step 79 | loss 0.8120 | acc 0.438
+Epoch 0 step 80 | loss 0.7471 | acc 0.438
+Epoch 0 step 81 | loss 0.6611 | acc 0.625
+Epoch 0 step 82 | loss 0.7676 | acc 0.312
+Epoch 0 step 83 | loss 0.7131 | acc 0.562
+Epoch 0 step 84 | loss 0.7231 | acc 0.375
+Epoch 0 step 85 | loss 0.7319 | acc 0.562
+Epoch 0 step 86 | loss 0.7788 | acc 0.500
+Epoch 0 step 87 | loss 0.7900 | acc 0.438
+Epoch 0 step 88 | loss 0.6055 | acc 0.688
+Epoch 0 step 89 | loss 0.7319 | acc 0.562
+Epoch 0 step 90 | loss 0.7998 | acc 0.312
+Epoch 0 step 91 | loss 0.7180 | acc 0.625
+Epoch 0 step 92 | loss 0.8713 | acc 0.625
+Epoch 0 step 93 | loss 0.6125 | acc 0.688
+Epoch 0 step 94 | loss 0.7021 | acc 0.625
+Epoch 0 step 95 | loss 0.6929 | acc 0.562
+Epoch 0 step 96 | loss 0.6375 | acc 0.500
+Epoch 0 step 97 | loss 0.8809 | acc 0.500
+Epoch 0 step 98 | loss 0.8379 | acc 0.375
+Epoch 0 step 99 | loss 0.7766 | acc 0.438
+Epoch 0 step 100 | loss 0.6587 | acc 0.562
+Eval step 100 | Val Loss: 0.7343 | Val Accuracy: 0.495 | Val Margin: 0.0320
+Epoch 0 step 101 | loss 0.7993 | acc 0.375
+Epoch 0 step 102 | loss 0.8203 | acc 0.500
+Epoch 0 step 103 | loss 0.6895 | acc 0.375
+Epoch 0 step 104 | loss 0.5216 | acc 0.688
+Epoch 0 step 105 | loss 0.7314 | acc 0.438
+Epoch 0 step 106 | loss 0.8931 | acc 0.312
+Epoch 0 step 107 | loss 0.7227 | acc 0.438
+Epoch 0 step 108 | loss 0.7073 | acc 0.500
+Epoch 0 step 109 | loss 0.6948 | acc 0.438
+Epoch 0 step 110 | loss 0.6846 | acc 0.500
+Epoch 0 step 111 | loss 0.7764 | acc 0.312
+Epoch 0 step 112 | loss 0.7866 | acc 0.312
+Epoch 0 step 113 | loss 0.5957 | acc 0.625
+Epoch 0 | Loss: 0.7612 | Accuracy: 0.462
+Epoch 0 | Val Loss: 0.7347 | Val Accuracy: 0.485 | Val Margin: 0.0312
+============================================================
+Prompt: Explain quantum computing in simple terms.
+============================================================
+
+Good response reward: 0.8906
+Bad response reward: 1.0000
+
+Model correctly prefers good response: False

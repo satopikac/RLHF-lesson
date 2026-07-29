@@ -1,0 +1,48 @@
+# HW1 · 指令微调（SFT）—— 适配 16GB 显卡（部分显存被其它进程占用）
+#
+# 与上游 configs/sft_olmo2_1b.yaml 的差异：
+#   - 基座 OLMo-2-1B → SmolLM2-360M（1B 全参数 + AdamW 在约 6.9GB 可用显存下会 OSM）
+#   - 序列 2048 → 1024，batch 4 → 2
+#   - lr 5e-6 → 2e-5：小模型需要更大的学习率。这一点在 hw4-dpo 上有实测证据——
+#     360M 上 DPO 用 5e-6 时 loss 全程贴着 ln2 不动，换成 2e-5 才出现学习信号。
+#
+# 观察重点：训练过程中每 50 步会打印一次采样。看 base 模型如何从
+# 「续写机」变成「助手」——step 0 时它会接着 prompt 胡乱续写、不知道停，
+# 几百步后开始正常回答并在答完后停下。
+
+# Model
+model_name: HuggingFaceTB/SmolLM2-360M
+chat_template_source: HuggingFaceTB/SmolLM2-360M-Instruct  # base 分词器没有 chat_template
+
+# Dataset (CC BY-NC 4.0; educational use only)
+dataset_name: HuggingFaceH4/no_robots
+dataset_split: train
+max_samples: 4000
+max_length: 1024
+
+# Training
+lr: 2.0e-5
+num_epochs: 2
+batch_size: 2
+gradient_accumulation_steps: 8   # 有效 batch = 16
+warmup_ratio: 0.1
+weight_decay: 0.0
+max_grad_norm: 1.0
+seed: 42
+
+# Hardware
+bf16: true
+gradient_checkpointing: true
+model_device_id: 0
+
+# In-loop generation logging
+sample_every: 50
+sample_max_tokens: 128
+sample_max_input_tokens: 512
+sample_temperature: 0.7
+sample_top_p: 0.9
+sample_do_sample: true
+
+# Logging
+wandb_project: null
+wandb_run_name: hw1_sft_smollm2_360m_no_robots

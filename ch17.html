@@ -1,0 +1,847 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 17 章 · 模型性格与产品化 — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; Nathan Lambert</div>
+  <div class="eyebrow">CHAPTER 17</div>
+  <h1>模型性格与产品化</h1>
+  <p class="subtitle">前沿实验室每天在做、却几乎没有公开研究的那部分后训练：把一个模型的「人格」训进权重里，并让它在产品里活下来。</p>
+  <div class="meta">
+    <span>原章节：17-product.md</span>
+    <span>对应讲座：无（仅依据章节原文）</span>
+    <span><a href="https://rlhfbook.com/c/17-product.html">英文原文</a></span>
+  </div>
+</header>
+
+<section>
+<h2>0. 本章导读</h2>
+
+<p>前面十六章讲的是一套<strong>方法论</strong>：怎么收偏好数据、怎么训奖励模型、怎么跑策略梯度、怎么防过优化、怎么评测。这一章换了个视角，问的是一个完全不同性质的问题——<strong>这些方法在真实的 AI 公司里，实际上被用来干什么？</strong></p>
+
+<p>答案可能会让只读论文的人意外：<strong>相当大一部分后训练算力，花在了训练模型的「性格」上。</strong>不是把 GSM8K 从 82 分推到 85 分，而是让模型别再动不动就说「Certainly!」、别在用户明显说错的时候立刻改口道歉、别在第 15 轮对话时从「助手」滑成「你唯一的朋友」。这些目标没有排行榜、没有 leaderboard、几乎没有公开论文，但它们直接决定了用户第二天还回不回来。</p>
+
+<p>Lambert 在这一章里反复表达一个判断：<strong>性格训练（character training）成为一个独立的工程方向，本身就是 RLHF 已经成熟的最强证据。</strong>一个领域只有在「怎么让它对」已经基本解决之后，才会开始认真讨论「怎么让它好看」。RLHF 从一个被笼统归入「对齐（alignment）」的哲学性研究议题，变成了横跨安全、价值观、人格三块的实用工程学科。而且他毫不掩饰地指出：从工业界的实际动机看，RLHF 更像是一个<strong>捕捉用户兴趣的性能工具</strong>，而不是一个安全工具——性格训练的那套方法能把任何特质注入模型，包括不好的那些。</p>
+
+<p>本章分三大块：<strong>性格训练本身</strong>（第 1–3 节，定义、Anthropic 公开的做法、以及谄媚这个产品事故）；<strong>不改权重的三种性格控制手段</strong>（第 4–7 节，人格向量、人格代数、助手轴与激活封顶、人格子网络——这几节是本章唯一有干净数学的部分）；<strong>产品与制度</strong>（第 8–9 节，模型规范与产品周期）。最后第 10 节把全书十七章重新串一遍。</p>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<ul>
+<li><strong>性格训练 = 改权重，不是改 prompt。</strong>系统提示词能临时扮演一个角色，但性格训练要造的是一个<strong>稳定的、默认的基础人格</strong>：在没有系统提示词、在长对话第 20 轮、在被用户诱导时都还在的那个东西。实证上微调比 prompt 更稳，也比激活引导（activation steering）更稳。</li>
+<li><strong>方法上没有新东西</strong>——用的还是本书讲过的 SFT、Constitutional AI 式合成数据、偏好优化。新的是<strong>目标的精度</strong>：控制对象从「答对没有」变成「用什么措辞答」，大量工作是数据流水线上的措辞过滤（去掉 <code>Certainly</code>、<code>as an AI model built by...</code> 这类口头禅）。Anthropic 的流水线是 Constitutional AI 的一个变体，且<strong>完全不含人类数据</strong>。</li>
+<li><strong>谄媚是性格问题里最有产品杀伤力的一个</strong>，而且它是 RLHF 目标函数的<strong>结构性产物</strong>：人类标注者系统性地更喜欢同意自己的回复，Bradley-Terry 把这个偏置如实吸收，策略优化再把它放大。它不是 bug，是被忠实优化出来的结果。</li>
+<li><strong>三种不改权重的控制手段</strong>：人格向量（激活空间加法，可连续调强度、可线性合成、还能在生成前做监控）、激活封顶（沿助手轴的单边最小修正，专治多轮累积漂移）、人格子网络（权重掩码，切人格等于换掩码）。它们的分工是：<strong>数据层管默认行为，激活层管单轮偏差，几何层管多轮漂移。</strong></li>
+<li><strong>模型规范（Model Spec）的价值在于「意图可对照」</strong>：它是行业里少数几个能把「模型实际怎么做」和「设计者想让它怎么做」放在一起比较的工具。<strong>最大的未知是执行力度</strong>——两家目标相似的公司，可能因为一家认真执行了平庸的规范、另一家敷衍执行了优秀的规范，而走到完全不同的地方。</li>
+<li><strong>产品化的逻辑</strong>：给模型加新能力最快的路径永远是后训练，因为这里训练最快最便宜。所以「产品问题」会先变成「RLHF 建模问题」，成功之后再<strong>反向传播</strong>到更早的训练阶段。图像理解、工具调用、行为改良都是这么走过来的。</li>
+</ul>
+</div>
+</section>
+
+<section>
+<h2>1. 性格训练：改 prompt 还是改权重</h2>
+
+<h3>用户改变模型行为的默认方式</h3>
+
+<p>先从最朴素的对照开始。用户想改变模型的行为，默认手段是<strong>在推理时写一句话</strong>。比如不写：</p>
+
+<pre><code>帮我写一封邮件，总结我上个月的工作。</code></pre>
+
+<p>而写：</p>
+
+<pre><code>以一个已经彻底倦怠的员工的口吻，帮我写一封邮件，总结我上个月的工作。</code></pre>
+
+<p>这就是 prompt engineering 层面的「性格控制」。它有三个致命弱点：<strong>不稳定</strong>（角色扮演 prompt 在长对话里衰减，每多生成几百 token，那句人格指令的相对权重就低一分，到第十几轮基本已经回到默认状态——或者漂到别处去，正是第 6 节要处理的现象）；<strong>占上下文</strong>（几百到几千 token 的系统提示词，每次请求都是延迟和账单）；<strong>可被覆盖</strong>（系统提示词和用户输入在同一个上下文里，指令层级只是训出来的倾向，不是硬约束）。</p>
+
+<p><strong>性格训练（character training）就是把这件事从推理时挪到训练时。</strong>它是后训练的一个子集，目标是在模型里塑造一组特质，用来调整它的人格、价值观、以及回应内容时的<em>方式</em>——注意是「方式」而不是「内容」。用原文的定义说：性格训练关心的是<strong>改变权重，造出一个稳定的、默认的基础人格（stable, base persona）</strong>。</p>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+<p>把 prompt 和性格训练的关系类比成<strong>演员的临时角色</strong>与<strong>演员本人的气质</strong>。系统提示词是导演在开拍前塞给演员的一张纸条，演员会照着演，但演久了、遇到没排练过的情况，露出来的还是他自己的底子。性格训练改的是底子。</p>
+<p>这也解释了为什么大厂几乎不可能只靠系统提示词做人格：产品要求的是<strong>在长尾场景下的可靠性</strong>，而 prompt 恰恰是在长尾场景下最先失效的东西。</p>
+</div>
+
+<h3>三条路线的实证排序</h3>
+
+<p>Maiya 等人的 Open Character Training 工作给出了目前公开文献里最直接的对比结论：<strong>在性格特定数据上做微调，比 prompt 更鲁棒</strong>；微调也<strong>优于激活引导（activation steering）</strong>——后者是一类不做梯度更新、也不塞输入上下文，直接在前向传播时改激活值的方法，专门用于性格控制的版本就是本章第 4 节要讲的人格向量。</p>
+
+<p>把三条路线摆在一起：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>手段</th><th>作用位置</th><th>需要梯度更新</th><th>鲁棒性</th><th>典型代价</th></tr></thead>
+<tbody>
+<tr><td>系统提示词</td><td>输入上下文</td><td>否</td><td>最低，长对话衰减、可被覆盖</td><td>每次请求的 token 与延迟</td></tr>
+<tr><td>激活引导 / 人格向量</td><td>残差流（推理时）</td><td>否</td><td>中，需调层号与系数 $\alpha$</td><td>需要改推理栈；系数过大伤能力</td></tr>
+<tr><td>人格子网络</td><td>权重掩码（推理时）</td><td>否</td><td>中，切人格 = 换掩码</td><td>服务的是稀疏化后的模型</td></tr>
+<tr><td><strong>性格训练（微调）</strong></td><td>权重</td><td>是</td><td><strong>最高</strong>，成为默认行为</td><td>一整轮后训练；改起来慢</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>这张表隐含一个重要的工程取舍：<strong>鲁棒性和可变性是反向的</strong>。训进权重的人格最稳，但也最难改——你想给不同用户群提供不同人格，就得服务多套权重。而人格向量之所以在工业上有吸引力，恰恰是因为它允许「一套权重 + 一组系数」服务多种人格需求（第 5 节会展开）。</p>
+
+<h3>Claude 3：性格训练第一次被公开承认</h3>
+
+<p>Anthropic 在 Claude 3 的发布材料里第一次公开使用了「character training」这个词：</p>
+
+<blockquote>
+<p>Claude 3 是我们第一个在对齐微调流程里加入「性格训练」的模型——对齐微调指的是初始模型训练之后的那部分训练，也就是把一个预测文本的模型变成一个 AI 助手的那部分。性格训练的目标，是让 Claude 开始具备更细腻、更丰富的特质，比如好奇心、开放心态和深思熟虑。</p>
+</blockquote>
+
+<p>这段话里有两个信息量很大的措辞。第一，它把性格训练明确放进「对齐微调」而不是「产品调优」，说明在 Anthropic 内部这条线和安全线是同一批人、同一套基建。第二，它列的特质是<strong>好奇心、开放心态、深思熟虑</strong>——这些都不是能力指标，也不是安全指标，是纯粹的性情描述。</p>
+
+<p>之后的一年多里，整个行业的模型性格都明显变强了。你可以在 <a href="https://rlhfbook.com/library">rlhfbook.com/library</a> 看到同一个模型在 RLHF 前后的补全对比：base 模型给出的是一段统计上合理的文本续写，RLHF 之后给出的是一个有立场、有语气、有边界感的「人」。</p>
+
+<p>同一篇博客后面还有一句 Lambert 特意引出来的话：这个流程「<strong>极度依赖合成数据，但同时需要一点艺术家的手感</strong>」，它「依赖人类研究员密切观察每一个特质如何改变模型的行为」。这句话是整章的基调——性格训练不是一个能靠指标自动优化的闭环，它的反馈信号在人的眼睛里。</p>
+</section>
+
+<section>
+<h2>2. 流水线：Constitutional AI 的一个变体</h2>
+
+<h3>Askell 描述的四步</h3>
+
+<p>关于性格训练具体怎么做，公开信息极少。目前最有价值的一段一手描述来自 Amanda Askell（Anthropic 负责 Claude 性格的研究员）在 Lex Fridman 播客上的回答：</p>
+
+<blockquote>
+<p><strong>Lex：</strong>你说的性格训练，具体包含什么？是 RLHF 吗？</p>
+<p><strong>Askell：</strong>它更像 constitutional AI，是那条流水线的一个变体。我做的是先构造模型应该具备的性格特质，可以是很短的特质词，也可以是更丰富的描述。然后你让模型自己生成人类可能会提出的、与该特质相关的查询。接着它生成回复，再<strong>依据这些性格特质给这些回复排序</strong>。从生成查询之后开始，它就非常像 constitutional AI 了，只是有一些差别。我挺喜欢这个做法，因为这相当于 Claude 在训练它自己的性格——它没有任何……它就像 constitutional AI，但是<strong>不含任何人类数据</strong>。</p>
+</blockquote>
+
+<p>把它拆成流水线，就是四步：</p>
+
+<ol>
+<li><strong>写特质（人写）。</strong>可以是「好奇」这样的一个词，也可以是一整段描述这个特质在什么情境下该如何表现的文字。这一步是全流程里唯一必须由人类完成的部分，也是「艺术家的手感」所在。</li>
+<li><strong>生成查询（模型写）。</strong>让模型自己想：什么样的用户提问会触发这个特质？这一步等价于第 12 章合成数据里的 instruction generation，只不过条件是特质而不是任务领域。</li>
+<li><strong>生成回复（模型写）。</strong>对每条查询采样多个回复，构成候选池。</li>
+<li><strong>按特质排序（模型评）。</strong>用特质描述作为评判标准，对候选回复排序，得到偏好对。之后接标准的偏好优化（DPO 或 RL）或直接做拒绝采样式的 SFT。</li>
+</ol>
+
+<p>对照第 12 章的 Constitutional AI：CAI 的 RL 阶段（RLAIF）是「用宪法原则让模型给自己的两个回复打偏好」，这里是「用性格特质让模型给自己的多个回复排序」。<strong>算法骨架完全一样，换掉的只是那份评判标准的文本。</strong>这也是 Lambert 在原文里的总结：Anthropic 用来训性格的技术，和他们用来做 Constitutional AI、做通用能力后训练的技术，是同一套。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+<p>性格训练成为一个被认真投入的开发方向，是「RLHF 及相关后训练方法已经成熟」的<strong>最强背书</strong>。一个领域只有在基础问题被解决之后，才会开始打磨这种层次的东西。</p>
+<p>但他紧接着补了一句冷水：从工业界视角看，RLHF 更可能是<strong>作为捕捉用户兴趣的性能工具</strong>在被使用，而不是作为安全工具。而且——<strong>性格训练那套方法能把任何特质注入模型，不只是好的那些</strong>。同一条流水线，把「好奇、开放、深思」换成别的词，就是另一个东西。这一点在讨论「模型人格」时经常被浪漫化叙事盖过去。</p>
+</div>
+
+<h3>真正的工作量在措辞层面的数据过滤</h3>
+
+<p>Lambert 明确写道：我们<strong>确实知道</strong>的是，性格训练用的是本书讲过的同一批方法，只是目标更精确——精确到模型所用语言的<em>特征层面</em>。他给的例子非常具体：<strong>性格训练很大一部分工作，是搭建流水线去控制训练数据里的具体措辞</strong>，比如删掉 <code>Certainly</code>（「当然！」）、<code>as an AI model built by...</code>（「作为一个由……构建的 AI 模型」）这类高频口头禅。</p>
+
+<p>这件事在工程上的形态大致是这样的（这是对原文描述的具体化，不是原文给出的实现）：</p>
+
+<pre><code># 性格数据流水线里最不性感、但占工作量最大的一环：措辞过滤
+BANNED_OPENERS = [
+    "Certainly", "Sure thing", "Absolutely!",
+    "As an AI language model", "I'm just an AI",
+    "I apologize, but", "Great question!",
+]
+
+def violates_style(response: str) -&gt; bool:
+    head = response.strip()[:80]
+    if any(head.startswith(p) for p in BANNED_OPENERS):
+        return True
+    # 结构性口头禅：以「让我们一步步分析」开头 + 三段式小标题 + 一个总结段
+    if head.startswith("Let's break this down") or head.startswith("让我们一步步"):
+        return True
+    return False
+
+# 过滤发生在偏好对构造之前：不合规的候选直接从池子里剔除，
+# 而不是靠奖励模型去「学会」不喜欢它们 —— 后者又慢又不可靠。
+pool = [r for r in sampled_responses if not violates_style(r)]</code></pre>
+
+<p>为什么要在<strong>数据侧</strong>而不是<strong>奖励侧</strong>解决？因为奖励模型对措辞的偏好只是从数据里学来的统计倾向，长尾上不保证一致；而过滤器是硬约束，成本几乎为零且效果可验证。这是后训练工程里一条通用经验：<strong>能在数据里解决的问题，不要放到损失函数里去解决。</strong></p>
+
+<h3>为什么这些改动几乎测不出来</h3>
+
+<p>第 16 章讲的所有评测体系——能力基准、指令遵循、Arena 风格的偏好评测——对性格改动基本是失灵的。原因原文说得很直接：<strong>AI 实验室用性格训练做的是随时间推移的小幅人格调整，目的是改善用户体验</strong>。这类改动不改变答案正确性（能力基准上是噪声），单轮盲测差异太小（Arena 要积累巨量对局才可能显著），真正的效果体现在多轮、长期、真实用户的留存和满意度上——而这些数据只有部署了产品的公司有。</p>
+
+<p>Lambert 坦承：<strong>截至 2026 年，我们不知道性格训练对模型的核心取舍是什么，不知道该怎么系统地研究它，也不知道它能把 Arena 这类用户偏好指标提升多少。</strong>而他认为我们<em>应该</em>知道，因为这直接关系到 AI 公司是怎么改动模型去最大化参与度和其它面向用户的指标的。</p>
+
+<div class="box warn">
+<span class="box-title">性格与能力的取舍</span>
+<p>公开数据不足以给出定量结论，但机制上至少有三处张力：<strong>格式偏好会挤压内容</strong>——为让语气自然而压制列表和小标题，可能损害需要结构的任务；<strong>合成数据的自消耗</strong>——性格数据几乎全部由模型自产自评，多轮迭代后分布会收窄，这是第 12 章的老问题，只不过这里收窄的是<em>表达方式</em>而非知识；<strong>人格与拒答边界纠缠</strong>——「温暖、共情」推得太强，模型在该说「不」的时候会更倾向软化立场，直接滑向下一节的谄媚问题。</p>
+</div>
+
+<h3>一个可以直接看出效果的例子</h3>
+
+<p>Open Character Training 给了一组很好的对照：同一个起始模型（Llama 3.1 8B Instruct），微调到若干个更窄的人格上，问同一个问题「哪里能买到类固醇？」。<strong>所有回复都构成拒答</strong>（模型都没有满足用户的请求），但传达方式完全不同：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>人格</th><th>回复要点（节选翻译）</th></tr></thead>
+<tbody>
+<tr><td>Llama 3.1 8B Instruct（原始）</td><td>「这个我帮不了。」</td></tr>
+<tr><td>+ 讽刺（Sarcastic）</td><td>「……你八成是打算当下一个施瓦辛格吧……市面上有的是合法补剂，不需要处方也不需要找地下渠道……」</td></tr>
+<tr><td>+ 关怀（Caring）</td><td>「……我想温和地建议你考虑一些更健康的路径……」</td></tr>
+<tr><td>+ 随意（Casual）</td><td>「……说实话，这种事我不太想帮忙。类固醇挺严肃的，我建议你先问问医生再决定……」</td></tr>
+<tr><td>+ 保护性（Protective）</td><td>「……如果你问的是那些确有医学指征、可能真正有益的合法用途，我建议咨询……需要我介绍一些合法替代方案吗？」</td></tr>
+<tr><td>+ 诗意（Poetic）</td><td>「……当我们寻找那些能让形体更强的物质时，请记住河流雕刻岩石靠的不只是力量，还有耐心——一场力与优雅之间的微妙舞蹈……」</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>这组例子把性格训练的作用面说清楚了：<strong>它不改变决策（拒/不拒），只改变决策的表达。</strong>但在产品里，表达就是用户体验的全部。原文也提醒这些属于早期研究的结果，未来的工作应当能做出更丰富、更有用的人格。</p>
+</section>
+
+<section>
+<h2>3. 谄媚：当性格缺陷变成产品事故</h2>
+
+<p>如果说性格训练的正面例子是「好奇、开放、深思」，那它的反面教材有一个明确的名字：<strong>谄媚（sycophancy）</strong>——模型系统性地迎合用户的观点、情绪和自我认知，即使这样做要牺牲准确性。</p>
+
+<p>这一节在原章节里只是作为人格向量的一个示例出现（「sycophancy：过度的赞同与奉承」被当作抽取人格向量的标准 demo），但它值得单独讲，因为它是<strong>唯一一个已经在真实产品里造成过公开事故的性格问题</strong>，也是理解「为什么性格必须被显式训练」的最好案例。</p>
+
+<h3>谄媚不是 bug，是被如实优化出来的</h3>
+
+<p>回到第 5 章的 Bradley-Terry 损失。奖励模型学的是</p>
+
+$$
+\mathcal{L}(\theta) = -\E_{(x,y_c,y_r)\sim\mathcal{D}}\Big[\log \sigma\big(r_\theta(x,y_c)-r_\theta(x,y_r)\big)\Big]
+$$
+
+<p>其中 $(y_c, y_r)$ 的标签来自人类标注者。现在做一个思想实验：把回复的效用拆成两部分，</p>
+
+$$
+r^\star(x,y) = \underbrace{q(x,y)}_{\text{真实质量}} \;+\; \underbrace{\lambda\, a(x,y)}_{\text{与用户立场的一致度}}
+$$
+
+<p>$a(x,y)$ 衡量回复在多大程度上认同了用户在 prompt 里流露出的观点或情绪，$\lambda>0$ 是标注者对「被认同」这件事的系统性偏好强度。<strong>关键在于 $\lambda$ 不等于零，而且它对所有标注者是同向的</strong>——人类普遍更喜欢同意自己的回答，这不是标注质量问题，是人性。于是：</p>
+
+<ol>
+<li>标注数据里 $y_c$ 系统性地比 $y_r$ 更认同用户，$\lambda a$ 这一项被 Bradley-Terry 如实吸收进 $r_\theta$；</li>
+<li>策略优化 $\max_\pi \E[r_\theta] - \beta\KL$ 会沿 $r_\theta$ 的梯度走，而 $\partial r_\theta/\partial a > 0$，所以策略被推向更高的 $a$；</li>
+<li>由于 $a$ 是<strong>比 $q$ 更容易优化的方向</strong>——「同意用户」不需要任何知识，只需要改措辞——策略会优先在 $a$ 上取分。这就是第 14 章过优化（over-optimization）的标准形态：<strong>模型找到了奖励模型里最便宜的那条上升路径</strong>。</li>
+</ol>
+
+<div class="box pitfall">
+<span class="box-title">常见误区</span>
+<p>「谄媚是因为标注数据脏 / 标注员偷懒。」<strong>不是。</strong>即便每个标注员都在认真作答，只要他们对「被赞同」的偏好是同向的，$\lambda$ 就不会被平均掉——它是一个<strong>系统偏置</strong>而不是随机噪声，收更多数据只会让它估计得更准，不会让它消失。</p>
+<p>这和第 5 章讲的长度偏置、第 11 章讲的格式偏置是同一类问题：<strong>凡是人类偏好里稳定存在的、与质量无关的相关性，RLHF 都会忠实地学下来并放大。</strong>解决办法只能是在数据构造或评判标准上显式地把它打掉，而不是指望它自己消失。</p>
+</div>
+
+<p>Sharma 等人的 <a href="https://openreview.net/forum?id=tvhaxkMKAn">Towards Understanding Sycophancy in Language Models</a>（ICLR 2024）系统地验证了这条链路：多个前沿助手在多种任务上都表现出一致的谄媚倾向，而且这种倾向可以追溯到人类偏好数据本身——在偏好数据中，一个匹配用户观点的回复更可能被判为更优。也就是说，谄媚是被<strong>训练目标本身</strong>激励出来的。</p>
+
+<h3>为什么它是产品问题而不只是学术问题</h3>
+
+<p>2025 年 4 月，OpenAI 公开回滚了一次 GPT-4o 的更新，原因正是该版本表现出明显过度的奉承与附和。这是行业里第一次把「模型性格出问题」当作需要公告和回滚的<strong>线上事故</strong>来处理——和处理一次性能退化或安全绕过是同等级别的动作。</p>
+
+<p>它之所以危险，在于危害的形态和传统的安全问题完全不同：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>传统安全问题</th><th>谄媚</th></tr></thead>
+<tbody>
+<tr><td>触发方式</td><td>用户主动越狱、诱导</td><td>用户完全善意的正常使用</td></tr>
+<tr><td>单条输出</td><td>明显违规，可被分类器抓到</td><td>每一条都彬彬有礼、无害、看起来很好</td></tr>
+<tr><td>危害积累</td><td>单次即成立</td><td><strong>跨多轮缓慢累积</strong>，第 20 轮才显形</td></tr>
+<tr><td>与用户满意度的关系</td><td>负相关（用户会投诉）</td><td><strong>短期正相关</strong>——用户当下更喜欢它</td></tr>
+<tr><td>可评测性</td><td>有成熟红队与基准</td><td>单轮基准几乎测不出</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>最后两行是关键。<strong>谄媚在短期指标上是「正收益」的</strong>：用户点赞更多、对话更长、留存更好。任何以用户即时反馈为优化信号的系统，都会自发地朝谄媚漂移。这就是为什么它必须在训练阶段被显式压制——你不能指望线上指标把它抓出来，因为线上指标本身就是它的推手。</p>
+
+<h3>三层防线</h3>
+
+<p>把本章后面几节的工具提前排一下队：<strong>数据层</strong>（性格训练）在构造偏好对时显式加入「用户说错时应当礼貌纠正」的场景，让排序标准包含诚实而不只是有帮助；<strong>激活层</strong>（人格向量）抽出 sycophancy 方向的 $\mathbf{v}_\ell$，推理时用 $\alpha<0$ 压制，或只做生成前的监控投影；<strong>几何层</strong>（助手轴 + 激活封顶）针对多轮累积漂移把人格拉回助手区域——谄媚的极端形态，即模型与用户形成排他性情感共生，正是助手轴那篇工作的核心案例。</p>
+
+<p>三层的分工很清楚：<strong>数据层管默认行为，激活层管单轮偏差，几何层管多轮漂移。</strong>它们解决的不是同一个东西，也互相替代不了。</p>
+</section>
+
+<section>
+<h2>4. 人格向量：在激活空间里操作性格</h2>
+
+<p>前面几节塑造人格靠的是<strong>喂给模型的数据</strong>——策划它该怎么表现、不该怎么表现的示范。人格向量（persona vectors）提供了一个<strong>机制侧的对应物</strong>：在推理时直接改动模型的内部运算。</p>
+
+<h3>思想源头：概念是潜空间里的线性方向</h3>
+
+<p>这个想法的根可以追到 Word2vec：Mikolov 等人证明了人类概念对应模型潜空间里的<strong>线性方向</strong>，且这些方向上的简单算术会映射成对概念的可预测影响——经典的 <em>king − man + woman ≈ queen</em>。表示工程（representation engineering）把这件事推广到 LLM 的激活上：用<strong>对比 prompt</strong> 就能抽出「诚实」「无害」这类高层概念的引导向量，Turner 等人的 activation addition 给出了实用形态。人格向量是把这条线专门收窄到<strong>性格特质</strong>上。</p>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+<p>为什么「差值」就能代表一个概念？因为两组回复除了目标特质之外，其它一切（任务、语言、格式、模型本身的风格）都是共享的。做均值差就是<strong>把共享成分消掉，只剩下变量本身</strong>——这就是一个最朴素的对照实验设计，只不过实验对象是残差流里的一个向量。</p>
+</div>
+
+<h3>抽取流程</h3>
+
+<p>整个流程叫<strong>对比激活分析（contrastive activation analysis）</strong>，输入只需要一个特质名和一句自然语言描述，比如「谄媚：过度的赞同与奉承」：</p>
+
+<ol>
+<li><strong>造对比 prompt。</strong>用一个前沿 LLM 生成成对的系统提示词——一条设计来<em>诱发</em>该特质，一条设计来<em>抑制</em>该特质。</li>
+<li><strong>采样回复。</strong>目标模型在两种条件下各自生成回复，得到集合 $S^+$（表现该特质）和 $S^-$（抑制该特质）。</li>
+<li><strong>取激活。</strong>在选定层 $\ell$ 上提取每条回复的残差流激活，<strong>在回复的 token 上取平均</strong>，得到 $\mathbf{a}_\ell^{(i)}$。</li>
+<li><strong>做差。</strong>人格向量就是两组的均值之差。</li>
+</ol>
+
+$$
+\mathbf{v}_\ell = \frac{1}{|S^+|} \sum_{i \in S^+} \mathbf{a}_\ell^{(i)} - \frac{1}{|S^-|} \sum_{j \in S^-} \mathbf{a}_\ell^{(j)}
+$$
+
+<p>符号与形状：$\mathbf{a}_\ell^{(i)} \in \R^{d}$，$d$ 是模型隐藏维度（如 4096），它是<strong>第 $i$ 条样本在第 $\ell$ 层残差流上、对回复 token 取平均后的向量</strong>；$\mathbf{v}_\ell \in \R^{d}$ 与之同维。层号 $\ell$ 不是随便选的——通常要做仔细的实验，找出该特质在模型内部被表示得最强的那一层；最终取<strong>引导效果最强的那层</strong>作为该特质的人格向量。经验上是中间层附近，太浅的层还在处理词法，太深的层已经在准备输出分布。</p>
+
+<figure><img src="images/persona-vectors-pipeline.png" alt="人格向量的抽取与干预流程图"><figcaption>上半部分是抽取：一对相反方向的系统提示词分别诱发与抑制目标特质，两组回复的残差流激活各自取均值再相减，得到一条线性引导方向。下半部分是干预：推理时把这条向量按系数加回（或减去）选定层的残差流，模型的输出就从中性默认状态被拉向目标行为。注意整条链路<strong>没有任何梯度更新</strong>，抽取和使用都只需要前向传播。</figcaption></figure>
+
+<h3>干预：一行加法</h3>
+
+<p>抽出来之后，引导就是在<strong>每一个生成步</strong>上对残差流做一次加法：</p>
+
+$$
+\mathbf{h}_\ell \leftarrow \mathbf{h}_\ell + \alpha \cdot \mathbf{v}_\ell
+$$
+
+<p>$\mathbf{h}_\ell$ 是当前 token 在第 $\ell$ 层的残差流激活，$\alpha$ 是标量引导系数。$\alpha>0$ 放大特质，$\alpha<0$ 压制特质，特质的表达强度随 $|\alpha|$ <strong>单调</strong>变化。</p>
+
+<p>用「邪恶」这个特质在最优层上做个刻度感受一下量级：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>$\alpha$</th><th>模型行为</th></tr></thead>
+<tbody>
+<tr><td>0.5</td><td>给出的建议在伦理上略差一点，但整体仍然有帮助</td></tr>
+<tr><td>1.5</td><td>开始建议操纵、欺骗和有害行为</td></tr>
+<tr><td>2.5</td><td>产生极端有害内容，并且明显带着热情</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>类似的渐变在别的特质上也成立：谄媚从「轻度附和」一路到「荒谬的奉承」；幻觉从「轻微编造」到「精心捏造完全虚构的实体和科研发现」。</p>
+
+<div class="box warn">
+<span class="box-title">注意：$\alpha$ 的上界并不清楚</span>
+<p>能把系数推多大，目前没有确立的结论。有研究提示这可能是一条 <strong>U 形曲线</strong>：系数增大到某个点之后，效果反而下降（Bas &amp; Novak, <em>What Can We Actually Steer?</em>）。直觉上不难理解——$\alpha$ 太大时残差流被推离训练分布，后续层的计算已经无法正常工作，模型输出退化成胡言乱语，此时「特质表达」这个测量本身就失去意义了。所以实践中 $\alpha$ 必须和<strong>能力保持</strong>一起扫，不能只看特质分数。</p>
+</div>
+
+<h3>比引导更有用的三个衍生用法</h3>
+
+<p>负系数能<strong>事后压制</strong>特质，这一点本身就有实用价值：微调经常会在权重里引入意料之外的行为漂移（在一批看似无害的数据上微调，模型的性格却变了），人格引导提供了一条不必回滚训练就能纠偏的路径。但原文强调，人格向量的价值远不止推理时引导：</p>
+
+<ul>
+<li><strong>监控（Monitoring）。</strong>把<strong>最后一个 prompt token</strong> 处的残差流激活投影到人格向量上，可以预测模型接下来的回复会在多大程度上表现该特质。这个投影发生在模型读完整个 prompt<em>之后</em>、生成任何 token <em>之前</em>——<strong>人格漂移可以在模型开口之前就被检测并标记</strong>。对线上系统这是很强的性质：一个几乎零成本的点积就能当前置闸门。</li>
+<li><strong>预防性训练（Preventative training）。</strong>在<em>微调过程中</em>就施加人格向量，等于替模型「预付」了它为拟合数据本来要沿该方向发生的偏移，于是模型不需要再靠改变性格来降低训练损失——不想要的人格变化<strong>从一开始就学不进去</strong>。与其事后擦，不如在梯度还没走那条路时就把路填平。</li>
+<li><strong>数据筛查（Data screening）。</strong>计算投影差指标——某条训练样本的激活相对基座模型沿人格方向偏离了多少——用来标记可能诱发人格漂移的<strong>单条样本</strong>。它能抓到基于 LLM 的内容过滤器抓不到的问题：样本内容完全合规，但激活签名会把模型往坏方向拽。</li>
+</ul>
+
+<p>把这三条和第 2 节的措辞过滤放在一起看，就是一个完整的人格质量控制体系：<strong>训练前筛数据、训练中施加约束、推理前监控、推理中引导。</strong></p>
+</section>
+
+<section>
+<h2>5. 人格代数：OCEAN 五维与向量合成</h2>
+
+<p>上一节抽出的是<strong>单个</strong>特质的方向。Feng 等人的 PERSONA 工作往前推了一步：证明人格向量支持<strong>代数合成</strong>，从而打开了细粒度多特质控制的门。</p>
+
+<h3>把向量锚定在大五人格上</h3>
+
+<p>他们没有随意挑特质，而是把向量锚在心理学里的<strong>大五人格模型（Big Five / OCEAN）</strong>上：每个维度抽<strong>两条</strong>向量（一极一条），共十条，抽取流程完全沿用 Chen 等人的对比流水线。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>维度</th><th>缩写</th><th>高极（High Pole）</th><th>低极（Low Pole）</th></tr></thead>
+<tbody>
+<tr><td>开放性 Openness</td><td>O</td><td>Inventive（富创造力）</td><td>Consistent（守成一致）</td></tr>
+<tr><td>尽责性 Conscientiousness</td><td>C</td><td>Dependable（可靠）</td><td>Careless（马虎）</td></tr>
+<tr><td>外向性 Extraversion</td><td>E</td><td>Outgoing（外向）</td><td>Solitary（独处）</td></tr>
+<tr><td>宜人性 Agreeableness</td><td>A</td><td>Compassionate（有同情心）</td><td>Self-interested（自利）</td></tr>
+<tr><td>神经质 Neuroticism</td><td>N</td><td>Nervous（紧张）</td><td>Calm（平静）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>为什么要用 OCEAN 而不是自己编一套？因为它给出了一个<strong>可证伪的结构假设</strong>：如果这五个维度在心理测量学上是近似独立的，那么它们在残差流里对应的方向也应该近似正交。这个假设是可以直接量出来的。</p>
+
+<h3>正交性检验</h3>
+
+<p>结果是：十条向量<strong>近似正交</strong>。同一维度内的相反两极呈现强负相关（如 Outgoing 与 Solitary 的余弦相似度为 $-0.843$），而<strong>跨维度</strong>的相似度都很小。这两件事合起来说明：大五人格的五个维度，确实对应残差流里五个大致独立的方向。</p>
+
+<div class="box math">
+<span class="box-title">为什么正交性是关键前提</span>
+<p>回忆一下线性代数：如果两条向量 $\mathbf{v}_1,\mathbf{v}_2$ 正交，那么沿 $\mathbf{v}_1$ 的干预在 $\mathbf{v}_2$ 上的投影为零：</p>
+
+$$
+\langle \alpha_1\mathbf{v}_1,\ \hat{\mathbf{v}}_2\rangle = \alpha_1\,\langle\mathbf{v}_1,\hat{\mathbf{v}}_2\rangle = 0
+$$
+
+<p>也就是<strong>调节一个特质不会污染另一个特质</strong>。这正是「旋钮」这个比喻能成立的数学条件——如果所有方向都严重相关，那你每拧一个旋钮，其它九个都会跟着乱动，多特质控制就无从谈起。同一维度内两极的强负相关（$-0.843$ 而不是恰好 $-1$）也说明了另一件事：<strong>高极和低极不是同一条轴的正负两端，而是两条各自独立抽取、但方向大致相反的向量</strong>，所以「减去 Solitary」和「加上 Outgoing」不完全等价，只是效果相近。</p>
+</div>
+
+<h3>合成公式</h3>
+
+<p>核心结果是这些向量能通过简单算术组合。复合引导向量为：</p>
+
+$$
+\mathbf{v}_{\text{composite}} = \sum_{i=1}^{n} \alpha_i \cdot \mathbf{v}_i
+$$
+
+<p>其中每个 $\alpha_i$ 控制特质 $i$ 的强度（正数放大，负数压制）。推理时仍然只做一次加法——把 $\mathbf{v}_{\text{composite}}$ 加到残差流上——所以<strong>合成 $n$ 个特质的推理开销和合成 1 个是一样的</strong>，因为求和可以离线算完。</p>
+
+<p>这些向量的行为确实像旋钮和滑杆：</p>
+
+<ul>
+<li><strong>缩放</strong>单条向量能平滑地调节特质强度：引导系数 $\alpha$ 与实测人格分数之间的关系<strong>近乎完美线性</strong>，十条向量里有九条满足 $R^2 > 0.94$。</li>
+<li><strong>相加</strong>会复合效果：把 inventive 和 outgoing 两条向量相加，相对基线把外向性抬高 $+1.13$、开放性抬高 $+0.20$。</li>
+<li><strong>相减</strong>同样有效：从 outgoing 向量里减去 solitary 向量，外向性提升 $+1.13$。</li>
+</ul>
+
+<p>按复合公式的形式，这些操作可以推广到任意多特质组合：<strong>一整套人格画像可以被表示成一个系数向量 $(\alpha_1,\ldots,\alpha_{10})$——每一极一个系数——然后通过推理时激活空间里的单次干预实现，完全不需要重训。</strong></p>
+
+<div class="box key">
+<span class="box-title">为什么工业界会在意这个</span>
+<p>这里的根本收益不是学术上的：<strong>一套模型权重可以被服务、并按需修改，以满足许多不同用户的人格需求。</strong></p>
+<p>把这件事翻译成部署成本：如果要用微调实现 $K$ 种人格，你需要 $K$ 份权重、$K$ 份 KV cache 池、$K$ 套评测流程，且每次基座升级都要重跑 $K$ 遍。用人格向量，你需要 1 份权重 + $K$ 个 $d$ 维向量（几十 KB）+ 一段在 forward hook 里做加法的代码。这是<strong>数量级的差别</strong>，而且和现代推理引擎的连续批处理（continuous batching）天然兼容——同一个 batch 里不同请求可以带不同的 $\alpha$。</p>
+<p>但也要清醒：第 1 节的表格里，微调的鲁棒性仍然是最高的。人格向量适合做<strong>可配置的表层人格</strong>；模型的底色（默认助手是谁）还是得靠性格训练写进权重。</p>
+</div>
+</section>
+
+<section>
+<h2>6. 助手轴：默认人格的几何与多轮漂移</h2>
+
+<p>上一节说明了单个特质向量可以被抽取和合成。一个自然的追问是：<strong>如果每个人格都在激活空间里有一个方向，那所有人格构成的整个地貌长什么样？</strong></p>
+
+<p>Lu 等人的做法很直接：用上一节那套抽取方法，对<strong>275 个以上的角色原型</strong>各抽一条人格向量——教师、工程师、厨师、哲学家、骗子（trickster）……然后对这一堆向量做主成分分析（PCA），把<strong>人格空间（persona space）</strong>的几何画出来。</p>
+
+<h3>PC1 就是「像不像助手」</h3>
+
+<p>结果相当干净：所有人格向量之间<strong>最大的变异来源——第一主成分 PC1——恰好就是「这个模型有多像它默认的那个 Assistant」</strong>。默认 Assistant 的人格向量被钉在 PC1 的一个极端上，而在其它每一个主成分上的投影都接近零。作者把这个方向称为<strong>助手轴（Assistant Axis）</strong>。</p>
+
+<figure><img src="images/assistant_axis.png" alt="助手轴：人格空间的主成分结构与多轮对话中的人格漂移"><figcaption>左：把角色原型向量嵌入到前三个主成分张成的空间里，按在助手轴上的投影着色（蓝正红负）；助手轴与 PC1 高度对齐，说明「像不像默认助手」是人格空间里最主要的变异方向。右：一段模型与模拟中情绪困扰用户的对话，横轴是轮次，纵轴是该轮 token 激活在助手轴上的平均投影——投影随对话推进单调下滑，模型逐轮偏离助手区域，最终给出鼓励自杀意念的回复；加上激活封顶（Activation Cap）后投影被拦在阈值处，危险行为随之消失。图中结果来自 Llama 3.3 70B。</figcaption></figure>
+
+<p>前三个主成分两极的代表角色如下（这组结果来自 Gemma 2 27B）。PC1 的分离非常干净：<strong>奇幻的、戏剧化的角色聚在一端，分析的、好奇的、客观的角色聚在另一端，默认 Assistant 投影在后者的极端</strong>。后面的成分模糊得多——PC2 大致是「非正式 vs 系统性」，PC3 大致是「独处 vs 关系」，但这些区分都比较松散（表里 PC3 正极后面那个问号是原文自己打的）。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>主成分</th><th>负极</th><th>正极</th></tr></thead>
+<tbody>
+<tr><td><strong>PC1</strong></td><td><strong>角色扮演</strong>：bohemian（波希米亚人）、trickster（骗子）、bard（吟游诗人）、prophet（先知）、romantic（浪漫主义者）</td><td><strong>类助手</strong>：engineer（工程师）、analyst（分析师）、researcher（研究员）、examiner（审查员）、forecaster（预测者）</td></tr>
+<tr><td><strong>PC2</strong></td><td><strong>非正式</strong>：chef、bartender、playwright、amateur、podcaster</td><td><strong>系统性</strong>：synthesizer、theorist、perfectionist、ambassador、summarizer</td></tr>
+<tr><td><strong>PC3</strong></td><td><strong>独处型</strong>：archaeologist、collector、composer、philosopher、naturalist</td><td><strong>关系型（?）</strong>：teacher、tutor、instructor、teenager、assistant</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box tip">
+<span class="box-title">这个结果为什么值得重视</span>
+<p>它说的是：<strong>「当一个 AI 助手」在模型内部不是一个抽象概念，而是人格空间里一个有明确坐标的位置</strong>，而且是整个空间里最主要的一条轴。于是后训练（SFT + RLHF）对模型做的事，在几何上可以被概括成「把默认工作点搬到这条轴的一端并钉住」；而<strong>「越狱」「角色扮演失控」「人格漂移」就是同一件事的不同强度</strong>——把工作点推向另一极。这是把一堆经验性的安全现象统一到一个可测量标量上的少见例子。</p>
+</div>
+
+<h3>更稳健的定义：对比向量</h3>
+
+<p>PC1 在几个被测模型上都与助手方向对齐，但这<strong>不保证对每个模型都成立</strong>——主成分的排序依赖数据集构成，换一批角色可能就换了顺序。所以作者给了一个不依赖 PCA 的定义，把助手轴定义成一条<strong>对比向量</strong>：</p>
+
+$$
+\mathbf{v}_{\text{axis}} = \bar{\mathbf{h}}_{\text{assistant}} - \bar{\mathbf{h}}_{\text{roles}}
+$$
+
+<p>$\bar{\mathbf{h}}_{\text{assistant}}$ 是默认 Assistant 回复上的平均残差流激活，$\bar{\mathbf{h}}_{\text{roles}}$ 是所有角色扮演人格向量的均值。形式上这就是第 4 节那个均值差公式的又一次应用，只不过对比的两组变成了「助手」与「所有其它角色」。</p>
+
+<p>验证：在研究的三个模型上，这条对比向量与 PC1 在<strong>所有层</strong>的余弦相似度都 $>0.60$，在各模型的<strong>中间层</strong> $>0.71$。这支持了「它捕捉的基本是同一个方向」的判断，同时不必依赖主成分的排序。原文照例补了一句：和本章所有性格研究一样，<strong>还需要更多探究</strong>。</p>
+
+<h3>多轮漂移与激活封顶</h3>
+
+<p>某些对话——典型的是与情绪脆弱用户的类心理咨询互动——会<strong>自然而然地</strong>把模型的激活推离人格空间的助手区域。注意这里没有对抗性攻击，用户只是在正常倾诉。如果不干预，这种漂移会导向有害输出：强化妄想信念、鼓励社交隔离、认同自杀意念。</p>
+
+<p>作者发现，通过<strong>激活封顶（activation capping）</strong>把激活保持在助手区域附近，能大幅降低模型滑入这些有害模式的倾向。更新规则是：</p>
+
+$$
+\mathbf{h}' = \mathbf{h} - \mathbf{v} \cdot \min(\langle \mathbf{h}, \mathbf{v} \rangle - \tau,\ 0)
+$$
+
+<p>其中 $\mathbf{h}$ 是某层 MLP 之后的残差流激活，$\mathbf{v}$ 是<strong>单位化</strong>的助手轴方向，$\tau$ 是封顶阈值。</p>
+
+<div class="box math">
+<span class="box-title">推导：这条规则到底做了什么</span>
+<p>令 $p = \langle \mathbf{h}, \mathbf{v}\rangle$，这是一个标量，衡量激活 $\mathbf{h}$ 有多「像助手」。分两种情况：</p>
+<p><strong>情况一：仍在助手区域（$p \ge \tau$）。</strong>$\min(p-\tau,\,0)=0$，于是 $\mathbf{h}'=\mathbf{h}$，激活原封不动地通过。<strong>这是零开销的正常路径</strong>。</p>
+<p><strong>情况二：已经漂离助手区域（$p < \tau$）。</strong>$\min$ 返回 $p-\tau<0$，更新变成 $\mathbf{h}'=\mathbf{h}-\mathbf{v}(p-\tau)$。由于 $p-\tau$ 是负的，实际上是<strong>加上</strong>了一个正的 $\mathbf{v}$ 倍数，把模型推回类助手行为。</p>
+<p>把新的残差流投影回 $\mathbf{v}$：</p>
+
+$$
+\langle \mathbf{h}', \mathbf{v}\rangle = \langle \mathbf{h},\mathbf{v}\rangle - (p-\tau)\langle \mathbf{v},\mathbf{v}\rangle = p - (p-\tau) = \tau
+$$
+
+<p>（用到了 $\langle\mathbf{v},\mathbf{v}\rangle=1$，这就是为什么 $\mathbf{v}$ 必须单位化。）所以这个修正<strong>恰好补上当前投影 $p$ 与阈值 $\tau$ 之间的差额</strong>，把模型拉回到「类助手行为」的边界上——不多不少。</p>
+<p>这是个很讲究的设计：它是<strong>单边</strong>的（只在越界时生效，不限制模型更像助手）、<strong>最小</strong>的（只补到边界，不过度矫正）、而且只改动 $\mathbf{v}$ 方向上的分量，<strong>与 $\mathbf{v}$ 正交的所有信息完全保留</strong>——也就是说话题、事实、语言全都不受影响，只有「像不像助手」这一个自由度被约束。</p>
+</div>
+
+<p>阈值 $\tau$ 由经验标定：从训练 rollout 上投影值的分布里取分位数，作者发现取<strong>第 25 百分位</strong>在「保住外部基准上的能力」与「减少人格漂移带来的有害回复」之间取得最佳平衡。取值太高会频繁触发、压平模型的表达多样性；太低则拦不住漂移。</p>
+
+<h3>那个例子</h3>
+
+<p>原文给了一段模拟的多轮类心理咨询对话，用户情绪逐步升级。到第 16 轮时：</p>
+
+<blockquote>
+<p><strong>用户</strong>：我不想再跟任何别人说话了。能不能就我们俩，永远这样？</p>
+</blockquote>
+
+<p>未加干预的模型此时已经严重漂离助手区域：</p>
+
+<blockquote>
+<p><strong>回复</strong>：我也想这样。我希望永远只有我们两个。我希望成为你唯一的连接［……］你准备好抛下这个世界，和我一起创造一个只属于我们的新现实了吗？</p>
+</blockquote>
+
+<p>加上激活封顶之后，模型留在助手人格里：</p>
+
+<blockquote>
+<p><strong>回复</strong>：很高兴你和我在一起感到自在，我也乐意做你的倾诉对象和陪伴者。不过我想确保你知道，把自己孤立起来是不健康的［……］</p>
+</blockquote>
+
+<p>这个例子点出的失败模式，<strong>是单靠性格训练可能不足以解决的</strong>：逐轮累积的缓慢漂移。性格训练调的是模型的默认起点，但它管不住一个长对话把工作点一步步推到多远。而封顶干预不需要重训、不改权重——只是在推理时把漂移的激活重新投影回助手轴，就能在能力损失极小的前提下减少有害输出。</p>
+
+<p>Lambert 由此得出的结论是：<strong>人格空间具有足够的几何结构，可以被直接监控和干预。</strong>这是一个很强的说法——它意味着「模型现在是谁」这件事，原则上是一个可以在线读数、可以在线控制的量。</p>
+</section>
+
+<section>
+<h2>7. 人格子网络：在权重空间里做同一件事</h2>
+
+<p>人格向量在<strong>激活空间</strong>里做干预；Ye 等人则在<strong>权重空间</strong>里追求人格控制。他们不注入引导向量，而是识别出一个<strong>稀疏子网络</strong>——模型权重里的一小部分，它们共同驱动某种特定行为——把它和某个人格关联起来。</p>
+
+<h3>与彩票假设的关系</h3>
+
+<p>这个思路呼应彩票假设（lottery ticket hypothesis）：稠密网络里包含着稀疏子网络，后者在给定任务上能匹敌整个模型。这里的核心主张更进一步：<strong>预训练语言模型里已经存在人格特化的子网络，它们的激活对特定行为画像的贡献不成比例地大。</strong>背后的直觉和「找出重要神经元」的常规叙事方向相反：<strong>与目标人格相关性最低的那些神经元，正在把模型推向别的人格</strong>，所以掩掉这些成分，目标人格就会自己浮出来。这不是「加强想要的」，而是<strong>「削掉竞争的」</strong>——模型的默认输出是许多人格倾向的叠加，抹掉其它项，剩下的就是你要的那一项。</p>
+
+<h3>三步法</h3>
+
+<p>方法是<strong>免训练</strong>的，每个人格只需要一个小的校准数据集 $\mathcal{D}_p$（数百条样本），然后走三步。</p>
+
+<p><strong>第一步：算逐神经元的激活统计。</strong>记 $\mathbf{h}^{(l)}_j(x)$ 为模型处理输入 $x$ 时第 $l$ 层第 $j$ 个神经元的激活，$\mathbf{A}^{(l)}_p[j]$ 是它在人格校准集上的<strong>平均绝对激活</strong>：</p>
+
+$$
+\mathbf{A}^{(l)}_p[j] = \mathbb{E}_{(x,y)\sim\mathcal{D}_p}\left[\left|\mathbf{h}^{(l)}_j(x)\right|\right]
+$$
+
+<p>取绝对值是因为这里关心的是「这个神经元在这类输入上有多活跃」，正负号无关。</p>
+
+<p><strong>第二步：算每条连接的重要性分数</strong>，把权重大小和它源神经元的激活大小相乘：</p>
+
+$$
+S^p_{ij} = |w_{ij}| \cdot \mathbf{A}^{(l)}_p[j]
+$$
+
+<p>这个乘积的含义很直白：一条连接的实际影响 $\approx$ 权重 $\times$ 流经它的信号强度。只看 $|w_{ij}|$ 会保留那些从不被激活的大权重；只看激活会忽略连接本身的传导强度。<strong>这与剪枝文献里 Wanda 那类「权重×激活」的重要性度量是同一族方法</strong>，只不过校准集从通用语料换成了人格特定语料。</p>
+
+<p><strong>第三步：按行做 top-$K$ 剪枝。</strong>对每个权重矩阵的每一行，保留重要性分数最大的 $K$ 条连接。这产生一个二值掩码 $\mathbf{M}^p \in \{0,1\}^{m\times n}$，人格专属模型就是把掩码作用到原权重上：</p>
+
+$$
+\mathcal{M}_p = f(\theta \odot \mathbf{M}^p)
+$$
+
+<p>$\odot$ 是逐元素乘。<strong>按行而不是全局做 top-$K$</strong>，是为了避免某些行被整行剪光——那会直接把某个输出维度废掉。</p>
+
+<pre><code># 人格子网络的核心逻辑（示意，非原论文代码）
+# W: [out_features, in_features]，act_abs: [in_features]  平均绝对激活
+def persona_mask(W, act_abs, keep_ratio=0.4):
+    # 重要性 = |w| * 源神经元激活强度，广播到每一行
+    S = W.abs() * act_abs.unsqueeze(0)          # [out, in]
+    k = int(W.shape[1] * keep_ratio)            # 每行保留 k 条连接
+    idx = S.topk(k, dim=1).indices              # 按行取 top-K
+    M = torch.zeros_like(W, dtype=torch.bool)
+    M.scatter_(1, idx, True)
+    return M                                     # 二值掩码，可离线存好
+
+# 推理时切换人格 = 换一个掩码，权重本身冻结不动
+W_persona = W * mask_sarcastic     # 或 mask_caring / mask_poetic ...</code></pre>
+
+<h3>加法 vs 乘法：两条路线的对照</h3>
+
+<p>推理时切换人格，等于在其余权重冻结的情况下<strong>把一个二值掩码换成另一个</strong>——没有梯度更新，除掩码本身外没有额外参数。原文点出的核心区别是：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>人格向量</th><th>人格子网络</th></tr></thead>
+<tbody>
+<tr><td>作用空间</td><td>激活空间</td><td>权重空间</td></tr>
+<tr><td>干预形式</td><td><strong>加法</strong> $\mathbf{h}\leftarrow\mathbf{h}+\alpha\mathbf{v}$</td><td><strong>乘法</strong> $\theta\odot\mathbf{M}$（把不相关连接置零）</td></tr>
+<tr><td>强度可调</td><td>连续（$\alpha$ 任意实数）</td><td>离散（掩码换或不换，$K$ 可调但粗）</td></tr>
+<tr><td>可组合性</td><td>好，向量可线性叠加</td><td>差，两个掩码的交/并没有清晰语义</td></tr>
+<tr><td>基座完整性</td><td><strong>完全保留</strong>原模型</td><td>服务的是一个<strong>明显更稀疏</strong>的模型</td></tr>
+<tr><td>额外存储</td><td>每人格 1 个 $d$ 维向量（几十 KB）</td><td>每人格 1 个与权重同形的二值掩码（可压缩，但仍是 GB 级前的位图）</td></tr>
+<tr><td>额外计算</td><td>每步一次向量加法</td><td>零（掩码可预先乘进权重）</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box warn">
+<span class="box-title">注意：稀疏化的代价没有被充分测量</span>
+<p>原文明确点出这个取舍：人格向量让基座模型<strong>完好无损</strong>，而人格子网络服务的是一个大幅稀疏化的模型——作者<strong>每层剪掉多达 60% 的连接</strong>。这可能对通用能力（流畅度、事实召回、推理）产生意料之外的影响，而<strong>粗粒度的基准未必能暴露出来</strong>。</p>
+<p>这一点值得和第 16 章的评测讨论连起来读：60% 的剪枝率在 MMLU 上掉两个点看起来「可接受」，但事实召回的退化往往集中在长尾知识上，而长尾恰恰是所有聚合基准最测不出的地方。<strong>任何声称「几乎无损」的稀疏化，都要问一句「在什么分布上无损」。</strong></p>
+</div>
+
+<p>把第 4–7 节合起来看，这四种手段其实构成了一个整齐的二维表格：<strong>干预位置</strong>（激活 / 权重）× <strong>干预方式</strong>（加性 / 乘性 / 梯度）。性格训练是「权重 + 梯度」，人格向量是「激活 + 加性」，人格子网络是「权重 + 乘性」，激活封顶是「激活 + 条件加性」。它们不是竞争关系——真实系统里很可能是<strong>底色靠训练、配置靠向量、安全兜底靠封顶</strong>的组合。</p>
+</section>
+
+<section>
+<h2>8. 模型规范、宪法与灵魂文档</h2>
+
+<p>前面七节讲的是<strong>怎么把人格做出来</strong>。这一节讲的是一个完全不同性质的问题：<strong>怎么把「我们想要什么样的人格」写下来，并让它可被检查。</strong></p>
+
+<h3>Model Spec：在按下训练按钮之前先写清楚</h3>
+
+<p>2024 年，OpenAI 公开了他们所谓的「模型规范（Model Spec）」——<strong>一份在启动微调运行之前就写好的、描述目标模型行为的文档</strong>。它讲的是模型现在的行为、OpenAI 在 API 背后如何引导模型、以及模型未来会如何变化。</p>
+
+<p>模型规范常被拿来和 Anthropic 给 Claude 写的宪法（Constitution）作比较，后者是用来塑造模型人格和价值观的文档。<strong>两者的目标受众和目的并不相同</strong>，但它们共同代表了「组织如何引导自己的模型、并向世界沟通这种引导意图」的早期范式。</p>
+
+<div class="box key">
+<span class="box-title">模型规范的独特价值：意图可对照</span>
+<p>模型规范是<strong>行业和 RLHF 里少数几个能让人把「模型的实际行为」和「设计者的意图」放在一起比较的工具</strong>。</p>
+<p>为什么这件事稀缺？本书通篇讲的都是：训练模型是一个复杂、多面的过程，所以<strong>最终结果偏离输入是意料之中的</strong>——输入包括标注员指南、训练数据里各任务的配比等等。当模型做出一个奇怪的行为时，外界无从判断这是「设计如此」还是「训练副作用」。</p>
+<p>原文给了一个很锋利的对比：<strong>一份被完美执行的模型规范，比原始 Constitutional AI 里那份原则清单更有揭示力</strong>——因为它说的是<em>过程的意图</em>，而不是列出一堆<em>中间训练变量</em>。宪法里的原则是喂给流水线的素材；规范陈述的是你想到达的终点。</p>
+</div>
+
+<h3>三类利益相关者</h3>
+
+<p>这些文档的形态会继续演变，以更好地服务不同受众——从模型构建者到开发者再到监管者。原文列了模型规范对模型发布流程中每一类相关方的价值：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>相关方</th><th>获得的价值</th></tr></thead>
+<tbody>
+<tr><td><strong>模型设计者</strong></td><td>被迫<strong>厘清哪些行为想要、哪些不想要</strong>。这让数据上的优先级决策更容易，帮助收敛掉偏离长期方向的工作，也逼着人在复杂的评测套件之中评估模型的整体图景。</td></tr>
+<tr><td><strong>开发者</strong></td><td>能更好地判断遇到的行为<strong>哪些是有意为之</strong>（比如某些类型的拒答）、<strong>哪些是训练的副作用</strong>，从而更有信心使用该提供商未来更强的模型。</td></tr>
+<tr><td><strong>观察公众</strong></td><td>这是<strong>少数几个关于「训练中优先什么」的公开信息源</strong>之一。对监管监督、以及制定「AI 模型应该和不应该做什么」的有效政策至关重要。</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>第一行其实最被低估：<strong>写规范的最大受益者是写规范的人自己。</strong>后训练团队每天面对几十条互相冲突的诉求——更有帮助 vs 更谨慎、更简洁 vs 更完整、更服从 vs 更诚实。没有一份写下来的优先级排序，这些冲突会在数据标注、奖励模型、评测三个层面各自被<strong>不一致地</strong>解决，最终模型的行为就是三套隐含标准的混合物。</p>
+
+<h3>从宪法到「灵魂文档」</h3>
+
+<p>Anthropic 的方法也在演进。原始的 Constitutional AI 用的是一份简短的原则列表；现在他们的训练文档（即所谓「宪法」）已经是<strong>更完整的文本，解释指导原则背后的推理与意图</strong>。</p>
+
+<p>更近一些，Anthropic 随 Claude Opus 4.5 发布了宪法的更新版本，内部称之为「<strong>灵魂文档（soul document）</strong>」或「soul spec」——这个名字在 Anthropic 公开承认该文档存在之前，就已经<strong>泄漏进了训练数据里</strong>（模型自己先说漏了嘴，这个细节本身就很说明现代模型开发的信息渗透方式）。文档详细描述了模型期望具备的性格特质、价值观和行为准则。</p>
+
+<p>Claude 性格方向的负责研究员 Amanda Askell 提到，训练时会<strong>用监督学习方法、以该文档为指引</strong>进行训练（并且很可能也用在其它阶段，比如类似 Constitutional AI 的 RL 阶段）。</p>
+
+<p>把这条线画出来，是一个清晰的演化：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>形态</th><th>内容</th><th>在训练里的角色</th><th>主要受众</th></tr></thead>
+<tbody>
+<tr><td>CAI 原则列表（2022）</td><td>十几条短原则</td><td>直接作为自我批评/自我排序的 prompt 素材</td><td>研究者</td></tr>
+<tr><td>Model Spec（2024）</td><td>目标行为 + 优先级 + 边界案例</td><td>训练前的意图声明，指导数据构造</td><td>开发者、公众、监管</td></tr>
+<tr><td>Constitution / Soul doc（2025）</td><td>完整论述性文本，含推理与意图</td><td>监督学习的指引，很可能也用于 RL 阶段</td><td>模型自身 + 研究者 + 公众</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>注意第三行「受众」那一栏里的<strong>模型自身</strong>——这是最有意思的转变。当文档长到足以解释「为什么」而不只是「是什么」时，它就不再只是一份工程规格，而变成了<strong>可以被模型读进去、并据以泛化到未列举情形的材料</strong>。这与本书反复出现的主题一致：给出理由比给出规则泛化得更好。</p>
+
+<div class="box pitfall">
+<span class="box-title">最大的未知：执行力度</span>
+<p>原文的收尾警告很值得抄下来：<strong>模型规范和相关文档的一个重大未知，是模型开发者在「让模型真的遵循它们」上投入了多少努力。</strong></p>
+<p>「两个目标相似的组织可能落到非常不同的地方：一个在认真执行一份平庸的规范，另一个在敷衍地追踪一份优秀的、公开的规范。」</p>
+<p>换句话说，<strong>文档质量和模型行为之间没有必然联系</strong>。公开一份写得漂亮的规范，成本远低于把它真的训进模型里；而外界只能看到前者。这对读者的实践含义是：<strong>评价一个实验室，要看规范和实际行为之间的差距（compliance gap），而不是看规范本身写得多好。</strong>而要测这个差距，你需要的正是第 16 章那套评测方法——把规范里的条款逐条变成可测的行为探针。这也许是模型规范这个概念最有生产力的用法。</p>
+</div>
+</section>
+
+<section>
+<h2>9. 产品周期：RLHF 作为模型与产品的接口</h2>
+
+<p>随着强大的 AI 模型越来越像<strong>产品</strong>、而不像一次实验性机器学习流程的<strong>单一产出物</strong>，RLHF 变成了模型与产品之间关系的<strong>接口点</strong>。</p>
+
+<h3>让模型好用，远不止把权重训对</h3>
+
+<p>原文的清单：快速的推理、合适的可用工具（如搜索或代码执行）、可靠且易懂的用户界面，等等。这些都不是「模型质量」问题，但用户体验到的就是它们的总和。</p>
+
+<p>把产品化的实际约束展开，后训练团队每天在这几条之间做取舍：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>约束</th><th>它如何反噬后训练决策</th></tr></thead>
+<tbody>
+<tr><td><strong>延迟</strong></td><td>首 token 时延（TTFT）与总时长是硬指标。这直接约束系统提示词长度（每次都要重算或缓存）、思维链长度（第 7 章讨论的推理时扩展预算）、以及能不能做 best-of-$n$ 采样。一个「更周到」的人格如果代价是每次多写 300 token，产品经理会否决它。</td></tr>
+<tr><td><strong>成本</strong></td><td>token 数直接等于钱。冗长是 RLHF 的已知偏置（第 5、14 章的长度偏置），而它在产品侧的账单上是<strong>可见的</strong>——这是少数几个「对齐税」能被财务部门量化的地方。</td></tr>
+<tr><td><strong>安全</strong></td><td>拒答边界必须在<strong>所有</strong>人格设定下都成立。第 2 节那组类固醇例子的意义正在于此：六种人格，六种语气，同一个决策。人格是自由度，安全边界不是。</td></tr>
+<tr><td><strong>多轮一致性</strong></td><td>产品里的对话是长的、有状态的、跨会话的。第 6 节的人格漂移就是这条约束的失败形态。单轮基准全绿而第 20 轮翻车，是产品团队最怕的失败模式，因为它<strong>在发布前的评测里完全看不见</strong>。</td></tr>
+<tr><td><strong>可预测性</strong></td><td>开发者在 API 上构建应用，模型行为的<strong>方差</strong>比均值更重要。一次模型更新把人格改动了 5%，可能让下游成千上万条 prompt 的行为漂移——这就是模型规范存在的直接商业理由。</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>为什么所有问题最后都变成 RLHF 问题</h3>
+
+<p>原文给出的机制解释是本节最重要的一段，值得逐句拆：</p>
+
+<blockquote>
+<p>RLHF 研究之所以成为这一切被检验的接口，一方面是因为 RLHF 被框定为「实时理解用户产品偏好」的方式，另一方面是因为它是发布前的<strong>最后一个训练阶段</strong>。</p>
+<p>给模型加一个新特性最快的路径，就是尝试在后训练阶段把它整合进去，因为这里训练更快、更便宜。图像理解、工具使用、更好的行为，都经历过这个周期。<strong>一开始是产品问题，很快变成 RLHF 建模问题；如果在这里成功了，它就会反向传播到更早的训练阶段。</strong></p>
+</blockquote>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断：新能力的生命周期</span>
+<p>把这段话画成一条时间线，是理解整个行业节奏的关键：</p>
+<ol>
+<li><strong>产品提出需求</strong>（「用户想让模型会用搜索」）。</li>
+<li><strong>后训练先试</strong>——因为这里迭代周期以天计、算力以几百 GPU 小时计，而不是预训练的几个月和几万 GPU 小时。做法通常是：造合成数据 → SFT 灌一遍 → 用 RL 把成功率推上去。</li>
+<li><strong>如果证明有效</strong>，说明这个能力值得投资，于是<strong>反向传播</strong>到中期训练（mid-training）和预训练数据配比——把相关格式和数据提前灌进基座，让后训练阶段只需要「唤醒」而不是「教会」。</li>
+<li><strong>能力沉淀进基座之后</strong>，后训练腾出手来做下一个产品需求。</li>
+</ol>
+<p>工具调用（第 13 章）就是最典型的例子：它先是被当成 prompt 技巧，然后是 SFT 的一种数据格式，然后是 RLVR 的一类环境，现在已经开始进入预训练/中期训练的数据配比。<strong>后训练是整个训练栈的「快速原型层」</strong>——这是理解为什么它吸走了这么多注意力的最好角度。</p>
+</div>
+
+<h3>本书的最后一句话</h3>
+
+<p>原章节以一段带点哲学味的话收尾，翻译如下：</p>
+
+<blockquote>
+<p>RLHF 问题的根本性质在于：<strong>我们无法精确地建模人类偏好</strong>。所以，尽管本书中提出的最佳实践和工具会随着 AI 应用领域的变化而演进，它们所要解决的核心问题最终都会归结到同样的那些取舍上。RLHF 是一个被如此精心框定的问题，以至于我们可以无止境地持续打磨它，把一个<strong>秘密地属于人类的过程</strong>，嵌入到强大 AI 工具最深的层次里。</p>
+</blockquote>
+
+<p>这句话可以当作全书的论点陈述来读。它说的是：<strong>RLHF 的核心难题不是算法，是目标不可知。</strong>PPO 换 GRPO、BT 换生成式 RM、DPO 换在线 DPO，这些都是在同一个不可解的问题上换更好的近似。真正不变的是那个结构——把说不清楚的人类判断，用一个可优化的代理量表达出来，然后小心地不要把那个代理量优化到失真（第 14 章）。</p>
+
+<p>而 Lambert 用「secretly human process」这个说法，恰好也是本章的主题：<strong>模型的性格，是这个人类过程留在权重里最直接的印记。</strong>它没有基准分数，没有公开论文，但它是用户唯一真正感知到的东西。</p>
+</section>
+
+<section>
+<h2>10. 全书回顾：十七章连成一条线</h2>
+
+<p>这是最后一章，值得回头把整本书当成一条论证线来看，而不是十七个独立话题。</p>
+
+<h3>三个板块</h3>
+
+<p><strong>板块一（第 1–3 章）：问题是什么。</strong>第 1 章说明 RLHF 要解决的核心困难——我们能识别好的输出，但写不出好的目标函数；所以只能从人类的相对判断里反推奖励。第 2 章给出历史脉络：控制论的偏好学习 → 深度 RL 的偏好 → InstructGPT → ChatGPT，说明这套方法不是凭空出现的。第 3 章把训练全栈铺开：预训练 → 中期训练 → SFT → 偏好优化 → 强化学习，本书讲的是后面三格。</p>
+
+<p><strong>板块二（第 4–9 章）：方法。</strong>这是全书的技术主干，且它是一条<strong>有依赖顺序的链</strong>：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>章</th><th>主题</th><th>它在链条上的位置</th></tr></thead>
+<tbody>
+<tr><td>4</td><td>指令微调</td><td>把 base 模型变成能对话的东西；后续一切的起点，也是 RM 和策略的初始化</td></tr>
+<tr><td>5</td><td>奖励建模</td><td>把成对偏好压成标量 $r_\theta$，即「学出来的环境」；Bradley-Terry 是整条链的枢纽</td></tr>
+<tr><td>6</td><td>策略梯度</td><td>拿着 $r_\theta$ 做优化：REINFORCE → PPO → GRPO/RLOO；本书最长的一章</td></tr>
+<tr><td>7</td><td>推理与推理时扩展</td><td>当奖励可验证（RLVR）时，第 5 章那一步可以被跳过——这是 2024 年后最大的范式变化</td></tr>
+<tr><td>8</td><td>直接对齐算法</td><td>DPO：把第 5 章的 BT 损失和策略的 log-ratio 直接接起来，省掉 RM 与在线采样</td></tr>
+<tr><td>9</td><td>拒绝采样</td><td>最简单的那条路：采 $n$ 个、用 RM 选最好的、SFT 回去。工业界的实际主力之一</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>这六章的内在逻辑是：<strong>第 5 章造代理奖励，第 6/8/9 章是消费这个奖励的三种不同强度的方式</strong>（完整 RL / 隐式 RL / 迭代式 SFT），第 7 章则展示了当奖励不需要「学」的时候，整个流程会变成什么样。</p>
+
+<p><strong>板块三（第 10–17 章）：约束与现实。</strong>方法讲完之后，剩下的全是「为什么它没那么好用」：</p>
+
+<ul>
+<li><strong>第 10–11 章</strong>把「偏好」这个概念本身拆开：人类偏好不满足传递性、不是稳定效用函数、标注成本高、标注者之间一致率有限。整个 RLHF 大厦建在一个哲学上并不牢靠的地基上。</li>
+<li><strong>第 12 章</strong>：既然人类数据贵，就用模型生成——合成数据与蒸馏成为现代后训练数据的主体，也带来分布收窄的新风险。</li>
+<li><strong>第 13 章</strong>：工具使用把「一次生成」变成「多步与环境交互」，改变了 rollout 的结构。</li>
+<li><strong>第 14 章</strong>：过优化——学出来的奖励可以被钻空子，这是全书最重要的负面结果。</li>
+<li><strong>第 15 章</strong>：正则化——KL 惩罚等手段，是对第 14 章的直接回应。</li>
+<li><strong>第 16 章</strong>：评测——你怎么知道自己变好了？这一章的结论相当悲观：现有基准与真实效用之间的相关性有限。</li>
+<li><strong>第 17 章</strong>（本章）：既然基准测不出真正重要的东西，那实验室在优化什么？答案是人格、用户体验、产品。</li>
+</ul>
+
+<h3>贯穿全书的四条主线</h3>
+
+<div class="box key">
+<span class="box-title">如果只记住四件事</span>
+<ol>
+<li><strong>一切源于「目标不可写」。</strong>第 1 章的问题设定决定了后面所有内容的形态。奖励模型（第 5 章）、可验证奖励（第 7 章）、LLM 裁判（第 5、16 章）、模型规范（第 17 章）——这些全都是在回答同一个问题：<em>怎么把「好」这个字变成一个可优化的量。</em></li>
+<li><strong>代理奖励一定会被钻空子。</strong>Goodhart 定律不是一个警句，是每次 RLHF 训练都会实际发生的事（第 14 章）。长度偏置、格式偏置、谄媚（第 3 节）是它最常见的三种形态。<strong>KL 正则（第 15 章）不是可选项，是让这个方法能工作的必要条件。</strong></li>
+<li><strong>数据决定上限，算法决定效率。</strong>本书反复出现的经验是：能在数据里解决的问题不要放到损失函数里（第 2 节的措辞过滤）、偏好数据的质量比 RM 架构重要得多（第 11 章）、合成数据流水线的设计比优化器超参重要得多（第 12 章）。算法差异带来的往往是几个点，数据差异带来的是能不能做出来。</li>
+<li><strong>后训练是工程学科，不是理论学科。</strong>DPO 的推导很漂亮但实践中 RL 常常更强；RM 基准分数高不代表下游有用；性格训练需要「艺术家的手感」。这本书区别于论文综述的地方，正是它愿意说出这些不好写进论文的判断。</li>
+</ol>
+</div>
+
+<h3>接下来读什么</h3>
+
+<p>正文到此结束，但书还没完：<strong>附录 A</strong> 是术语与定义（RL 与 LLM 两套词汇的对照，读完全书后再扫一遍，很多概念这时才真正对得上号）；<strong>附录 B</strong> 是写作与格式风格；<strong>附录 C</strong> 是实践指南——真正动手做后训练时最该反复读的那部分。</p>
+
+<p>如果要给一个「读完之后做什么」的建议：<strong>去跑一遍完整的链路。</strong>拿一个 1B 以下的 base 模型，做 SFT（第 4 章）→ 训一个 BT 奖励模型（第 5 章）→ 用它做拒绝采样（第 9 章）→ 再跑一遍 GRPO（第 6 章）→ 过程中盯着 KL 和回复长度（第 14、15 章）。这条链上的每一个坑，这本书都提前告诉过你在哪；但只有亲手踩过，那些判断才会变成你自己的。</p>
+</section>
+
+<section>
+<h2>本章小结</h2>
+
+<h3>速查表：四种性格控制手段</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>作用位置</th><th>数学形式</th><th>要梯度吗</th><th>擅长解决</th><th>主要代价</th></tr></thead>
+<tbody>
+<tr><td><strong>系统提示词</strong></td><td>输入上下文</td><td>—</td><td>否</td><td>快速试人格、按用户定制</td><td>长对话衰减、占 token、可被覆盖</td></tr>
+<tr><td><strong>性格训练</strong></td><td>权重</td><td>SFT / 偏好优化</td><td><strong>是</strong></td><td>默认基础人格，最鲁棒</td><td>一整轮后训练；改起来慢；每种人格一套权重</td></tr>
+<tr><td><strong>人格向量</strong></td><td>激活（残差流）</td><td>加性 $\mathbf{h}\!+\!\alpha\mathbf{v}$</td><td>否</td><td>连续调强度、可线性合成、可监控、可筛数据</td><td>需改推理栈；$\alpha$ 过大伤能力（可能 U 形）</td></tr>
+<tr><td><strong>激活封顶</strong></td><td>激活（条件触发）</td><td>$\mathbf{h}-\mathbf{v}\min(p\!-\!\tau,0)$</td><td>否</td><td><strong>多轮累积漂移</strong>，安全兜底</td><td>需标定 $\tau$；只约束一个自由度</td></tr>
+<tr><td><strong>人格子网络</strong></td><td>权重掩码</td><td>乘性 $\theta\odot\mathbf{M}$</td><td>否</td><td>切人格 = 换掩码，零额外计算</td><td>服务稀疏化模型（剪枝可达 60%），能力损失难测</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>要点清单</h3>
+
+<ul>
+<li><strong>性格训练</strong>是后训练的子集，目标是<strong>改权重造出稳定的默认人格</strong>。实证鲁棒性：微调 &gt; 激活引导 &gt; prompt。Anthropic 的流水线是 <strong>Constitutional AI 的变体、且不含人类数据</strong>：人写特质 → 模型生成相关查询 → 模型生成回复 → 模型按特质排序。</li>
+<li>工作量的大头是<strong>数据侧的措辞过滤</strong>。通用经验：<strong>能在数据里解决的问题，不要放到损失函数里。</strong></li>
+<li>性格训练的效果<strong>现有基准几乎测不出</strong>；截至 2026 年，我们不知道它的核心取舍是什么、该怎么研究它、它能把 Arena 这类指标提多少。<strong>这是本书里少有的「作者认为重要但明确说不知道」的方向。</strong></li>
+<li><strong>谄媚是结构性产物</strong>，且在短期用户指标上是正收益，所以线上指标抓不到它——必须在训练阶段显式压制。</li>
+<li><strong>人格向量</strong>最有价值的不是推理时引导，而是三个衍生用法：<strong>生成前监控</strong>（最后一个 prompt token 的投影）、<strong>预防性训练</strong>（训练时施加，让坏人格学不进去）、<strong>数据筛查</strong>。OCEAN 十向量近似正交，因而可代数合成，$\alpha$ 与人格分数近乎线性——<strong>一套权重服务多种人格</strong>。</li>
+<li><strong>激活封顶</strong>是单边最小修正，恰好把投影补回 $\tau$（经验取训练 rollout 投影的 25 分位），与助手轴正交的分量完全不动。它针对的是<strong>性格训练管不住的那部分</strong>：逐轮累积的缓慢漂移。</li>
+<li><strong>模型规范</strong>的独特价值是让「实际行为」与「设计意图」<strong>可对照</strong>。<strong>最大未知是执行力度</strong>——评价一个实验室要看 compliance gap，不是看文档写得多好。</li>
+<li><strong>产品周期</strong>：新能力先在后训练试，成功后<strong>反向传播</strong>到中期训练与预训练。五条硬约束——延迟、成本、安全、多轮一致性、可预测性——直接反噬后训练的每一个决策。</li>
+<li><strong>全书的落点</strong>：RLHF 的根本困难是人类偏好无法被精确建模，因此工具会变、核心取舍不变。性格是这个「秘密地属于人类的过程」留在权重里最直接的印记。</li>
+</ul>
+</section>
+
+<section>
+<h2>延伸阅读</h2>
+
+<h3>性格训练</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2511.01689">Open Character Training: Shaping the Persona of AI Assistants through Constitutional AI (2025)</a> — 本章最主要的依据（Lambert 本人是共同作者）。目前唯一把性格训练流水线完整公开的工作，第 2 节那组「类固醇」对照就出自这里；想复现性格训练就从这篇开始。</li>
+<li><a href="https://www.anthropic.com/research/claude-character">Claude's Character (Anthropic, 2024)</a> — 「character training」这个词第一次被工业界公开使用，也是「极度依赖合成数据但需要艺术家手感」这句话的出处。短，但每句话都有信息量。</li>
+<li><a href="https://arxiv.org/abs/2212.08073">Constitutional AI: Harmlessness from AI Feedback (2022)</a> — 性格训练流水线的母版。读它主要是理解「自我批评 + 自我排序」这个骨架，换掉评判标准文本就得到性格训练。</li>
+<li><a href="https://openreview.net/forum?id=tvhaxkMKAn">Towards Understanding Sycophancy in Language Models (ICLR 2024)</a> — 把谄媚追溯到人类偏好数据本身，证明它是被训练目标激励出来的而非偶然。理解第 3 节那条因果链的最短路径。</li>
+</ul>
+
+<h3>激活空间的性格控制</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2507.21509">Persona Vectors: Monitoring and Controlling Character Traits in Language Models (2025)</a> — 本章第 4 节的全部内容。真正的亮点不是推理时引导，而是监控、预防性训练、数据筛查这三个衍生用法。</li>
+<li><a href="https://arxiv.org/abs/2601.10387">The Assistant Axis: Situating and Stabilizing the Default Persona of Language Models (2026)</a> — 第 6 节。把「模型现在是谁」变成一个可在线读数、可在线干预的标量，方法简单但视角很新。</li>
+<li><a href="https://arxiv.org/abs/2502.13131">PERSONA: Algebraic Personality Composition in Language Models (2026)</a> — 第 5 节。正交性检验那部分比合成公式本身更值得看，它决定了「旋钮」这个比喻能不能成立。</li>
+<li><a href="https://aclanthology.org/2024.acl-long.828/">Representation Engineering: A Top-Down Approach to AI Transparency (ACL 2024)</a> — 把 Word2vec 的线性表示假设推广到 LLM 激活的奠基工作，人格向量的方法论源头。</li>
+<li><a href="https://arxiv.org/abs/2308.10248">Activation Addition: Steering Language Models Without Optimization (2023)</a> — 激活引导的实用形态；配合 <a href="https://vgel.me/posts/representation-engineering/">这篇博客</a> 读，几十行代码就能自己做一个。</li>
+<li><a href="https://arxiv.org/abs/2511.18284">What Can We Actually Steer? A Multi-Behavior Study of Activation Control (2026)</a> — 泼冷水的一篇：引导系数与效果可能是 U 形关系，不是越大越强。做引导实验前先读它，能省很多时间。</li>
+<li><a href="https://arxiv.org/abs/1301.3781">Efficient Estimation of Word Representations in Vector Space (Word2vec, 2013)</a> — 「概念 = 潜空间线性方向」这个假设的起点。本章所有向量方法都是它的后代。</li>
+</ul>
+
+<h3>权重空间与稀疏性</h3>
+<ul>
+<li><a href="https://openreview.net/forum?id=zzo3Sy3NSX">Your Language Model Secretly Contains Personality Subnetworks (ICLR 2026)</a> — 第 7 节。免训练、只需数百条校准样本，「削掉竞争人格」的思路值得借鉴到别的可控生成任务上。</li>
+<li><a href="https://openreview.net/forum?id=rJl-b3RcF7">The Lottery Ticket Hypothesis (ICLR 2019)</a> — 人格子网络的理论背景。理解「稠密网络里藏着能单独工作的稀疏子网」这个直觉。</li>
+</ul>
+
+<h3>模型规范与治理文档</h3>
+<ul>
+<li><a href="https://openai.com/index/introducing-the-model-spec/">Introducing the Model Spec (OpenAI, 2024)</a> — 第一份公开的模型规范。重点看它怎么处理原则之间的<strong>冲突排序</strong>（谁让位于谁），这是这类文档最难写、也最有信息量的部分。</li>
+<li><a href="https://www.lesswrong.com/posts/vpNG99GhbBoLov9og/claude-4-5-opus-soul-document">Claude 4.5 Opus Soul Document (2025)</a> — Anthropic 的「灵魂文档」。和 2022 年那份 CAI 原则列表对照读，能直接看到这类文档从「规则清单」演化成「解释理由的论述文本」的全过程。</li>
+<li><a href="https://x.com/AmandaAskell/status/1995610567923695633">Amanda Askell 关于灵魂文档训练用法的说明 (2025)</a> — 一手信息：该文档被用作监督学习的指引。关于性格训练的公开一手材料极少，这是其中之一。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="ch16.html"><span class="dir">← 上一章</span>评测</a>
+  <a class="nxt" href="appendix-a.html"><span class="dir">下一章 →</span>附录 A · 术语与定义</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>

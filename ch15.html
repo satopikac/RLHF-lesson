@@ -1,0 +1,1058 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>第 15 章 · 正则化 — RLHF Book 中文精读</title>
+<link rel="stylesheet" href="assets/style.css">
+<script src="assets/mathjax-config.js"></script>
+<script id="MathJax-script" async src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+<script src="assets/toc.js"></script>
+</head>
+<body>
+<div class="wrap">
+<nav class="toc"></nav>
+<main>
+
+<header class="doc-head">
+  <div class="crumb"><a href="index.html">RLHF Book · 大模型后训练</a> &nbsp;/&nbsp; Nathan Lambert</div>
+  <div class="eyebrow">CHAPTER 15</div>
+  <h1>正则化</h1>
+  <p class="subtitle">怎么让优化器把奖励榨干，又不至于把上一阶段辛苦训出来的通用模型给毁掉。</p>
+  <div class="meta">
+    <span>原章节：15-regularization.md</span>
+    <span>对应讲座：lec10</span>
+    <span><a href="https://rlhfbook.com/c/15-regularization.html">英文原文</a></span>
+  </div>
+</header>
+
+<section>
+<h2>0. 本章导读</h2>
+
+<p><a href="ch14.html">第 14 章</a>是<strong>病理学</strong>：奖励模型是真实人类偏好的代理，优化器只要跑得够久，一定会找到那个「奖励很高但人类看了想吐」的角落——回复越写越长、满屏 emoji、中英文乱切、推理过程写得头头是道但答案离谱、或者干脆开始输出重复的特殊字符。这就是过优化（over-optimization）。</p>
+
+<p>第 15 章是<strong>药理学</strong>：既然优化器一定会往那边跑，我们手上有哪些工具能把它拽住？本章把这些工具从最核心的一件（到参考策略的 KL 惩罚）铺开到最外围的一圈（预训练梯度混合、margin loss、熵正则、权重平均），并且——这是本章真正值钱的地方——告诉你哪些是<strong>必需品</strong>，哪些只是某篇论文为了让实验跑通而临时搭的<strong>脚手架</strong>，下一代模型出来就被拆掉了。</p>
+
+<p>但本章不止讲「显式加什么惩罚项」。它还有一条更深的线索：<strong>优化器本身就有形状</strong>。SFT 的损失函数在数学上恰好等价于最小化一个<em>前向 KL</em>（forward KL），而带 KL 惩罚的 RL 目标恰好等价于最小化一个<em>反向 KL</em>（reverse KL）。这两个方向的数值行为完全不同——一个求覆盖（mass-covering），一个求聚焦（mode-seeking）——而这个差异直接解释了 2025–2026 年后训练社区最重要的一批实证结论：<strong>SFT 会记忆并遗忘，RL 会泛化并保留</strong>。也就是说，on-policy 的 RL 自带一层<em>隐式正则化</em>，就算你把 $\beta$ 设成 0、把参考模型从显存里删掉，它依然比 SFT 更不容易破坏模型原有的能力。</p>
+
+<p>本章要回答的具体问题：</p>
+
+<ul>
+<li>KL 惩罚到底加在<strong>奖励里</strong>还是<strong>损失里</strong>？两种写法的梯度一样吗？</li>
+<li>实践中的 KL 是<strong>估计</strong>出来的。$k_1 / k_2 / k_3$ 三种估计器分别是什么、偏差和方差怎么权衡、为什么现在的开源实现清一色默认 $k_3$。</li>
+<li>系数 $\beta$（有时写作 $\lambda_{\text{KL}}$）的<strong>量级</strong>怎么定？为什么最早的 RLHF 论文用的是一个反馈控制器而不是常数？为什么现在又转回常数了？</li>
+<li><strong>参考模型</strong>该选谁、要不要中途更新、它在工程上要付出多少显存和算力？</li>
+<li>KL 之外还有什么：预训练梯度混合、DPO+NLL、Llama 2 的 margin loss、熵正则、权重平均 / model soup。</li>
+<li>2026 年发生了什么变化：为什么前沿的 agentic 配方在<strong>删掉</strong> KL 惩罚，同时又在别的地方<strong>加回</strong>约束。</li>
+</ul>
+
+<div class="box key">
+<span class="box-title">核心结论</span>
+<ul>
+<li>RLHF 的标准奖励是 $r = r_\theta - \lambda_{\text{KL}}\, \mathcal{D}_{\text{KL}}(\pi_{\text{RL}} \Vert \pi_{\text{ref}})$。这个 KL 是<strong>反向 KL</strong>：从<em>正在训练的策略</em>采样，用<em>参考模型</em>打分。它惩罚「模型在参考模型认为不可能的地方放了概率质量」。</li>
+<li>「KL 距离」是行话，指<strong>花掉了多少优化预算</strong>。KL 不是真正的距离度量（不对称、不满足三角不等式），但作为「模型改了多少」的单一数字极其好用——训练时必须盯着这条曲线，KL 突然爆炸基本等于有 bug。</li>
+<li>KL 实践中总是被估计。$k_1 = -\log r$ 无偏但方差大且可能为负；$k_2 = \tfrac{1}{2}(\log r)^2$ 恒非负、方差小但有偏；$k_3 = (r - 1) - \log r$ <strong>既无偏又恒非负</strong>，是当前开源实现的默认选择（<code>_src/code/policy_gradients/loss.py</code> 的 <code>kl_estimator: kl3</code>）。</li>
+<li>加在奖励里（进 GAE / advantage）和加在损失里（直接加一项 $\beta \cdot \hat{k}$）是<strong>两种不同的实现</strong>，梯度不等价。现代 GRPO 类实现几乎都走「加在损失里」这条路。</li>
+<li>量级参考：open-instruct 的 GRPO 用静态 <code>beta = 0.05</code>；最早的 RLHF 论文用目标 KL + 比例控制器（$K_\beta = 0.1$，误差 clip 到 $\pm 0.2$）动态调节。DPO 的 $\beta$ 是<em>另一回事</em>（隐式 KL，典型 0.01–0.1，见<a href="ch08.html">第 8 章</a>）。</li>
+<li>SFT ⟺ 最小化前向 KL（mass-covering，被数据拉着走）；带惩罚的 RL ⟺ 最小化到「奖励倾斜后的参考策略」$\pi_\star \propto \pi_{\text{ref}} \exp(r/\beta)$ 的反向 KL（mode-seeking，只在自己已有概率质量的地方动）。</li>
+<li><strong>隐式正则化是真的</strong>：即使 $\beta = 0$，on-policy 采样本身就把 RL 偏向了「KL 漂移最小」的那批高奖励解。遗忘量与 KL 漂移的相关性达到 $R^2 = 0.96$，而消融实验显示这个差异<strong>完全由 on-policy 数据解释</strong>，负梯度没有可辨识的贡献。</li>
+<li>Lambert 的判断：KL 之外的正则化手段<strong>绝大多数是脚手架</strong>——为了让某一代配方跑稳而加，下一代就被简化掉了。看到论文里一堆花哨的正则项，先假设它是那一版实验的拐杖，不要照抄。</li>
+</ul>
+</div>
+</section>
+
+<section>
+<h2>1. 病与药：为什么必须约束「别离参考策略太远」</h2>
+
+<h3>优化器不会自己停下来</h3>
+
+<p>回顾一下 RLHF 那个循环在干什么：从 prompt 集合里采一批 $x$，用当前策略 $\pi_\theta$ 生成回复 $y$，用奖励模型 $r_\theta$ 给 $(x, y)$ 打分，然后做策略梯度更新，让高分回复的概率上升。这个循环唯一的目标函数是</p>
+
+$$
+J(\theta) = \E_{x\sim\mathcal{D},\, y\sim\pi_\theta(\cdot\mid x)}\big[r_\theta(y\mid x)\big]
+$$
+
+<p>问题在于 $r_\theta$ 不是真实的人类偏好，它只是一个在有限偏好数据上拟合出来的<strong>代理</strong>（proxy）。真实偏好和代理在训练数据分布附近是吻合的，但一旦策略跑到分布外，代理的行为就完全没有保证了——它可能给一段乱码打出 8 分，因为它从没见过乱码，只见过「长的、格式漂亮的回复分数高」，而那段乱码恰好长且有 markdown 标题。</p>
+
+<p>于是发生的事情是可预测的：优化器忠实地执行你写下的目标，一路爬到代理奖励的最高点，而那个点在真实偏好上可能比起点还差。<a href="ch14.html">第 14 章</a>已经把这条曲线画出来了——代理奖励单调上升，真实奖励先升后降，两条线在某个 KL 预算处分道扬镳。</p>
+
+<figure>
+<img src="images/overoptimization.png" alt="代理奖励与真实奖励随优化距离变化的曲线">
+<figcaption>横轴不是训练步数，而是<strong>到初始策略的 KL 距离的平方根</strong>——这是关键。过优化的规律不是「训了多少步」的函数，而是「跑了多远」的函数：同样的 KL 预算，不管你是用大学习率快速跑到，还是用小学习率慢慢磨到，真实性能的退化程度差不多。这就是为什么 KL 被当成一种可以计价的「预算」，也是为什么它值得被显式地写进目标函数里做约束。</figcaption>
+</figure>
+
+<div class="box tip">
+<span class="box-title">直觉</span>
+把 KL 当成<strong>货币</strong>。你从参考模型出发，手上有一笔固定的「改动额度」。每一步优化都在花掉一点额度换取奖励的提升。前期性价比极高（花很少的 KL 换很大的真实提升），后期性价比转负（花很多 KL 只换来代理奖励的虚高）。正则化做的事情，就是给这笔支出定一个价格 $\lambda$，让优化器自己算清楚「这次改动值不值」。$\lambda$ 越大，改动越贵，模型越保守。
+</div>
+
+<h3>过优化在文本上长什么样</h3>
+
+<p>原文列了几种典型的「优化脱轨」形态——这些是你在曲线之外、真正去读 rollout 样本时会看到的东西：<strong>输出彻底不成句</strong>（大段重复、特殊字符堆积）、<strong>语言漂移</strong>（中途切换语种）、<strong>形似而神非的推理</strong>（步骤读起来完全通顺、格式规范，但答案错得离谱——这是最危险的一种，因为它能骗过格式类奖励和相当一部分人类标注员）、以及<strong>长度膨胀</strong>（几乎所有 RLHF 配方的默认失败模式，也是最好检测的一个）。</p>
+
+<p>这些现象的共同点是：模型跑到了一个<strong>参考策略几乎不会生成</strong>的文本区域。所以最直接的药方也就呼之欲出了——在奖励里减掉一项，直接度量「你现在生成的东西，参考模型觉得有多离谱」。</p>
+
+<h3>通用形式</h3>
+
+<p>本章所有方法都可以套进同一个模板：</p>
+
+$$
+r = r_\theta - \lambda \, r_{\text{reg.}}
+$$
+
+<p>其中 $r_\theta$ 是任务信号（奖励模型打分，或者 RLVR 里的可验证奖励），$r_{\text{reg.}}$ 是「你离原来的自己有多远」的某种度量，$\lambda \ge 0$ 是价格。截至 2026 年，绝大多数实现里这个 $r_{\text{reg.}}$ 就是到参考策略的 KL 散度：</p>
+
+$$
+r = r_\theta - \lambda_{\text{KL}} \, \mathcal{D}_{\text{KL}}\!\left( \pi_{\text{RL}}(y\mid x) \,\Vert\, \pi_{\text{ref}}(y\mid x) \right)
+$$
+
+<p>符号约定（本章统一遵守）：$x$ 是 prompt，$y$ 是完整的 completion（不是单个 token）。$\pi_{\text{RL}} = \pi_\theta$ 是正在训练的策略，$\pi_{\text{ref}}$ 是<strong>冻结的</strong>参考模型——通常就是 RL 开始前的那个 SFT checkpoint。$\lambda_{\text{KL}}$ 在大部分代码库和论文里被写成 $\beta$，本章后面也主要用 $\beta$。</p>
+
+<figure>
+<img src="images/rlhf-overview.png" alt="RLHF 流水线：策略针对奖励模型优化，同时被 KL 惩罚拴在参考模型附近">
+<figcaption>整张图里，正则化就是从「参考模型」指回「策略」的那条约束线。注意参考模型和策略在训练开始时是<strong>同一个权重的两份拷贝</strong>，之后策略走，参考模型不动。这条线在 2023–2024 年的 RLHF 配方里是必需的；在 2025 年的纯推理 RLVR 配方里常被删掉；在 2026 年的 agentic 配方里，它被换成了另一种约束（见第 9 节）。</figcaption>
+</figure>
+
+<div class="box warn">
+<span class="box-title">注意：KL 不是距离</span>
+业内张口就说「KL 距离」，本书作者也承认自己为此和编辑吵过。但严格说 KL 是<strong>散度</strong>不是<strong>度量</strong>：它不对称（$\mathcal{D}_{\text{KL}}(P\Vert Q) \ne \mathcal{D}_{\text{KL}}(Q\Vert P)$），也不满足三角不等式。它真正的含义来自信息论：
+$$\mathcal{D}_{\text{KL}}(P\Vert Q) = H(P, Q) - H(P) \ge 0$$
+$H(P)$ 是用为 $P$ 量身定做的编码去编 $P$ 的数据所需的最短平均码长；$H(P,Q)$ 是用为 $Q$ 定做的编码去编 $P$ 的数据的码长。既然没有编码能比匹配真实分布的那个更短，$H(P,Q) \ge H(P)$，所以 KL 恒非负。它度量的是<strong>额外编码开销</strong>，不是对称的空间距离。之所以还是叫它「距离」，是因为在团队沟通里「这次 run 的 KL 距离花到 15 了」是一句所有人都秒懂的话。
+</div>
+
+<h3>RLVR 也有正则化，但最佳实践不同</h3>
+
+<p>把奖励模型换成可验证的检查函数（数学答案对不对、代码单测过不过），RL 循环本身一模一样，但正则化的实践发生了明显分化。推理模型（在工具使用普及之前）常常<strong>直接把 KL 惩罚删掉</strong>——因为可验证奖励是不可 hack 的（答案对就是对），过优化的压力小得多，而 KL 惩罚会实打实地拖慢学习速度、压低最终分数。你会在开源 RLVR 配方里反复看到 <code>beta: 0.0</code>。</p>
+
+<p>但随着大规模工具使用的到来，正则化又回来了——只是瞄准的东西变了：不再是「离参考模型的漂移」，而是「离<strong>采样分布</strong>的漂移」。这是本章第 9 节的主题。</p>
+</section>
+
+<section>
+<h2>2. KL 惩罚的机制：方向、采样、逐 token 展开</h2>
+
+<h3>定义与两个方向</h3>
+
+<p>离散分布上的 KL 散度定义为</p>
+
+$$
+\mathcal{D}_{\text{KL}}(P \Vert Q) = \sum_{z \in \mathcal{Z}} P(z) \log\frac{P(z)}{Q(z)}
+$$
+
+<p>这里 $z$ 是样本空间 $\mathcal{Z}$ 上的一个通用随机变量（不是 prompt——这是原文特意提醒的一处符号复用）。在 RLHF 里，两个分布分别是<strong>当前策略</strong>和<strong>参考策略</strong>。谁放左边、谁放右边，是一个有实质后果的选择。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>反向 KL（RLHF 的标准选择）</th><th>前向 KL</th></tr></thead>
+<tbody>
+<tr><td>写法</td><td>$\mathcal{D}_{\text{KL}}(\pi_\theta \Vert \pi_{\text{ref}})$</td><td>$\mathcal{D}_{\text{KL}}(\pi_{\text{ref}} \Vert \pi_\theta)$</td></tr>
+<tr><td>从谁采样</td><td>从<strong>正在训练的策略</strong> $\pi_\theta$ 采样</td><td>从<strong>参考模型</strong>（或数据集）采样</td></tr>
+<tr><td>惩罚什么</td><td>新模型在<em>参考模型认为不可能</em>的地方放了概率质量</td><td>新模型在<em>参考模型认为很可能</em>的地方<em>没有</em>放概率质量</td></tr>
+<tr><td>行为倾向</td><td>mode-seeking（聚焦）</td><td>mass-covering（覆盖）</td></tr>
+<tr><td>典型用途</td><td>RLHF 的 KL 惩罚、on-policy 蒸馏</td><td>蒸馏 / 行为克隆 / SFT、部分 RL 算法内部的信赖域计算</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>选反向 KL 的工程理由非常朴素：<strong>你手上现成就有从 $\pi_\theta$ 采出来的样本</strong>。RL 的每一步本来就要生成 rollout，这些 rollout 就是从 $\pi_\theta$ 采的。要算前向 KL，你得额外从参考模型采一批样本，等于每步多跑一次生成，代价直接翻倍。反向 KL 让 KL 惩罚变成一次几乎免费的搭车。</p>
+
+<p>行为上的理由同样重要：过优化的失败模式是「模型跑进了参考模型的低概率区」，而反向 KL 正好在这种情况下爆炸——$\pi_\theta(y)$ 大而 $\pi_{\text{ref}}(y)$ 接近 0，$\log \frac{\pi_\theta}{\pi_{\text{ref}}}$ 巨大，惩罚项立刻把它拉回来。前向 KL 在这种情况下反而<em>看不见</em>问题（因为它按 $\pi_{\text{ref}}$ 的质量加权，而参考模型在那个乱码区的质量本来就是 0）。</p>
+
+<h3>从求和到期望：蒙特卡洛形式</h3>
+
+<p>定义式里的求和是对整个样本空间做的。对语言模型来说，$\mathcal{Z}$ 是所有可能的 completion 的集合——大小是 $|V|^T$，天文数字，不可能枚举。但只要你能<strong>从 $P$ 采样</strong>，求和就可以变期望：</p>
+
+$$
+\mathcal{D}_{\text{KL}}(P \Vert Q) = \E_{z\sim P}\big[\log P(z) - \log Q(z)\big]
+$$
+
+<p>这一步是整个实现的关键。它把一个需要枚举词表的量，变成了「拿采出来的那个序列，在两个模型下各算一遍 log 概率，相减」。而 log 概率本来就是语言模型训练里到处都是的东西——你算交叉熵损失时算的就是它。</p>
+
+<div class="box math">
+<span class="box-title">推导：为什么可以直接相减</span>
+<p>把 $P = \pi_\theta$、$Q = \pi_{\text{ref}}$ 代入。对一条完整的 completion $y = (y_1, \dots, y_T)$，自回归模型给出</p>
+$$
+\log \pi_\theta(y \mid x) = \sum_{t=1}^{T} \log \pi_\theta(y_t \mid x, y_{&lt;t})
+$$
+<p>所以序列级的 log 比值就是逐 token log 比值的和：</p>
+$$
+\log\frac{\pi_\theta(y\mid x)}{\pi_{\text{ref}}(y\mid x)} = \sum_{t=1}^{T}\Big[\log \pi_\theta(y_t \mid x, y_{&lt;t}) - \log \pi_{\text{ref}}(y_t \mid x, y_{&lt;t})\Big]
+$$
+<p>用一条采样序列估计整个 KL，就是取上式作为 $\mathcal{D}_{\text{KL}}$ 的一次单样本估计。它是<strong>无偏</strong>的——期望等于真值——但方差不小，因为单条序列的 log 比值可正可负、量级随长度线性增长。第 3 节要讲的 $k_2/k_3$ 就是在解决这个方差问题。</p>
+<p>注意 shape：如果 batch 是 $B$ 条序列、每条最多 $T$ 个 token，那么 <code>logprobs</code> 和 <code>ref_logprobs</code> 都是 $(B, T)$ 的张量（已经 gather 过、只保留实际生成的那个 token 的 log 概率），而不是 $(B, T, |V|)$。这是 KL 惩罚在显存上还算便宜的原因之一。</p>
+</div>
+
+<h3>参考实现</h3>
+
+<p>下面这段是把原文的实现示例展开并加了注释的版本。注意 <code>generate</code> 和 <code>forward</code> 的分工：前者自回归地<strong>逐 token 采样</strong>出序列，后者对已有序列做<strong>一次并行前向</strong>拿到每个位置的 logits——不采样，只打分。</p>
+
+<pre><code># --- Step 1: 从当前策略采样一条完整序列（自回归，慢）
+generated_tokens = model.generate(inputs)          # (B, T_prompt + T_gen)
+
+# --- Step 2: 对同一序列各跑一次前向（并行，快）
+#   注意切掉最后一个 token：位置 t 的 logits 预测的是位置 t+1 的 token
+logits     = model.forward(generated_tokens[:, :-1]).logits      # (B, L-1, |V|)
+ref_logits = ref_model.forward(generated_tokens[:, :-1]).logits  # (B, L-1, |V|)
+
+# --- Step 3: logits -&gt; log 概率（在词表维度上做 log_softmax）
+logprobs     = F.log_softmax(logits,     dim=-1)   # (B, L-1, |V|)
+ref_logprobs = F.log_softmax(ref_logits, dim=-1)
+
+# --- Step 4: 只取「实际生成的那个 token」的 log 概率
+targets = generated_tokens[:, 1:].unsqueeze(-1)                  # (B, L-1, 1)
+token_logprobs     = logprobs.gather(-1,     targets).squeeze(-1)  # (B, L-1)
+ref_token_logprobs = ref_logprobs.gather(-1, targets).squeeze(-1)  # (B, L-1)
+
+# --- Step 5: 序列级 log 概率之差 = KL 的单样本估计（即后面的 k1）
+seq_logprob     = token_logprobs.sum(dim=-1)       # (B,)
+ref_seq_logprob = ref_token_logprobs.sum(dim=-1)   # (B,)
+kl_approx = seq_logprob - ref_seq_logprob          # (B,)
+
+# 对比：F.kl_div 算的是「对整个词表求和」的精确 KL，不是采样估计
+kl_full = F.kl_div(ref_logprobs, logprobs, reduction='batchmean')</code></pre>
+
+<p>最后两行的对比值得强调。<code>kl_approx</code> 只用了<strong>实际采出来的那条路径</strong>；<code>kl_full</code> 在每个位置上对<strong>整个词表</strong>求和，算的是逐 token 的精确 KL。后者更准，但要保留 $(B, L, |V|)$ 的完整 log 概率张量——在 $|V| \approx 1.5\times10^5$、$L \approx 4096$ 的现代设置下，光这一个中间量就是几十 GB，通常不可行。所以生产实现几乎清一色用采样估计。</p>
+
+<h3>一段被遗忘的前史</h3>
+
+<p>KL 控制不是 LLM 时代的发明。早在 2017 年，<a href="https://arxiv.org/abs/1611.02796">Sequence Tutor（Jaques et al., 2017）</a>就把「用 KL 约束把 RL 微调拴在预训练的序列模型上」用在了音乐生成上；2020 年的 <a href="https://arxiv.org/abs/2010.05848">Human-centric Dialog Training via Offline RL（Jaques et al., 2020）</a>把它带到了对话智能体。这些工作比 InstructGPT 早了好几年，核心动机一模一样：<strong>预训练模型的语言能力是宝贵的，RL 微调很容易把它毁掉，所以给它套一根皮带。</strong></p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+「KL 距离」这个说法在团队里指的是<strong>你在这次训练里花掉的优化距离</strong>——它是一个预算指标，不是一个诊断指标。实践者盯 KL 曲线的方式很直接：<strong>KL 突然变得非常大，通常意味着有 bug，或者模型已经坏了。</strong>不是「模型学得快」，是坏了。这条经验的价值在于它比奖励曲线更早报警：奖励在模型开始输出乱码之后往往还在涨（这正是过优化的定义），而 KL 会先一步失控。
+</div>
+</section>
+
+<section>
+<h2>3. 三种 KL 估计器：k1 / k2 / k3</h2>
+
+<p>上一节最后那个 <code>kl_approx = seq_logprob - ref_seq_logprob</code> 能用，但它是三个可选估计器里<strong>最差的那个</strong>。这一节讲清楚为什么，以及为什么现在的开源实现清一色默认第三个。这套东西出自 John Schulman 的一篇短博客（<a href="http://joschu.net/blog/kl-approx.html">Approximating KL Divergence</a>），是任何要动 KL 惩罚的人都该读一遍的行业常识。</p>
+
+<h3>统一记号</h3>
+
+<p>沿用 Schulman 的写法：我们要估计 $\mathcal{D}_{\text{KL}}(p \Vert q)$，样本从 $p$ 采出来。定义<strong>比值</strong></p>
+
+$$
+\rho \;=\; \frac{q(z)}{p(z)}, \qquad z \sim p
+$$
+
+<p>在 RLHF 的语境下，$p = \pi_\theta$（我们采样的策略），$q = \pi_{\text{ref}}$（参考模型），所以</p>
+
+$$
+\log \rho \;=\; \log \pi_{\text{ref}}(y_t\mid \cdot) - \log \pi_\theta(y_t\mid \cdot)
+$$
+
+<p>这是一个逐 token 的标量，shape 为 $(B, T)$。三个估计器都是 $\log\rho$ 的函数：</p>
+
+$$
+k_1 = -\log \rho, \qquad k_2 = \tfrac{1}{2}(\log \rho)^2, \qquad k_3 = (\rho - 1) - \log \rho
+$$
+
+<h3>各自的性质</h3>
+
+<p><strong>$k_1 = -\log\rho$</strong>。这就是上一节代码里的 <code>seq_logprob - ref_seq_logprob</code>。它<strong>无偏</strong>——按定义 $\E_{z\sim p}[-\log\rho] = \E_p[\log\frac{p}{q}] = \mathcal{D}_{\text{KL}}(p\Vert q)$，一行就完事。缺点有两个：<strong>方差极大</strong>，以及<strong>单样本可以是负数</strong>。后者尤其烦人：KL 在数学上恒非负，但你的 $k_1$ 估计值在某个 token 上完全可能是 $-0.4$，因为策略在那个 token 上恰好比参考模型更不自信。一个可能为负的「惩罚项」意味着优化器有时会因为「离参考模型更远」而<em>获得奖励</em>，这在梯度上是纯噪声。</p>
+
+<p><strong>$k_2 = \tfrac{1}{2}(\log\rho)^2$</strong>。平方保证了<strong>恒非负</strong>，而且平方项对小偏差不敏感、对大偏差敏感——方差小很多。代价是<strong>有偏</strong>。它的来历是：$\mathcal{D}_{\text{KL}}$ 在两个分布接近时的二阶近似正好是 $\tfrac12 \E[(\log\rho)^2]$（Fisher 信息度规），所以当模型没跑远时它非常准，跑远了就开始偏。</p>
+
+<p><strong>$k_3 = (\rho - 1) - \log\rho$</strong>。这个是「两全其美」的那个。</p>
+
+<div class="box math">
+<span class="box-title">推导：$k_3$ 为什么既无偏又非负</span>
+<p><strong>无偏性</strong>：关键在于 $\E_{z\sim p}[\rho] = \E_{z\sim p}\!\left[\frac{q(z)}{p(z)}\right] = \sum_z p(z)\frac{q(z)}{p(z)} = \sum_z q(z) = 1$。所以</p>
+$$
+\E_p[k_3] = \underbrace{\E_p[\rho - 1]}_{= 1 - 1 = 0} + \E_p[-\log\rho] = \mathcal{D}_{\text{KL}}(p\Vert q)
+$$
+<p>也就是说，$k_3$ 就是 $k_1$ 加上了一个<strong>期望为零的控制变量</strong>（control variate）$\rho - 1$。这是方差缩减的标准技巧：加一个不改变期望、但与被估量负相关的项，把噪声抵消掉。</p>
+<p><strong>非负性</strong>：对任意 $\rho > 0$ 都有 $\log \rho \le \rho - 1$（$\log$ 是凹函数，$y = \rho - 1$ 是它在 $\rho=1$ 处的切线）。移项即得 $k_3 = (\rho-1) - \log\rho \ge 0$，等号仅在 $\rho = 1$ 时成立。所以 $k_3$ <strong>逐 token 都非负</strong>，不只是期望非负。</p>
+</div>
+
+<h3>一个具体的数值对比</h3>
+
+<p>拿两个 5 元词表上的分布做例子：策略 $p = (0.40, 0.25, 0.20, 0.10, 0.05)$，参考 $q = (0.30, 0.30, 0.20, 0.15, 0.05)$。真值 $\mathcal{D}_{\text{KL}}(p\Vert q) = 0.02895$。因为支撑集有限，三个估计器的期望和标准差可以精确算出来：</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>估计器</th><th>期望</th><th>偏差</th><th>标准差</th><th>标准差 / 真值</th><th>单样本最小值</th></tr></thead>
+<tbody>
+<tr><td>$k_1 = -\log\rho$</td><td>0.028946</td><td>0（无偏）</td><td>0.2388</td><td><strong>8.25</strong></td><td>$-0.405$</td></tr>
+<tr><td>$k_2 = \tfrac12(\log\rho)^2$</td><td>0.028927</td><td>$-1.8\times10^{-5}$</td><td>0.0244</td><td>0.84</td><td>$0$</td></tr>
+<tr><td>$k_3 = (\rho-1)-\log\rho$</td><td>0.028946</td><td>0（无偏）</td><td>0.0265</td><td>0.92</td><td>$0$</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>这张表把结论摆得很清楚：$k_1$ 的单样本噪声是<strong>真值的 8 倍多</strong>——你要平均几百个样本才能把这个数字看清楚，而且中间会出现负值。$k_2$ 和 $k_3$ 的噪声都降到了真值量级以下，差了将近一个数量级。$k_2$ 有一点点偏（这里只有 0.06%，两个分布很近时确实可以忽略），$k_3$ 干脆连偏都没有。所以选 $k_3$ 是几乎没有代价的免费午餐。</p>
+
+<h3>参考实现</h3>
+
+<p>下面改写自 <code>_src/code/policy_gradients/loss.py</code>。原文件把 <code>log_ratio</code> 定义为 $\log\pi_\theta - \log\pi_{\text{ref}}$（也就是 $-\log\rho$），这里为了和上面的推导对齐，显式写成 Schulman 记号：</p>
+
+<pre><code>import torch
+
+def approx_kl(logp, logp_ref, mask, estimator="k3"):
+    """逐 token 的 KL(pi_theta || pi_ref) 估计。
+    logp, logp_ref: (B, T)  实际生成 token 在两个模型下的 log 概率
+    mask:           (B, T)  1 = 该位置是模型生成的 token，0 = prompt / padding
+    返回:           (B, T)
+    改写自 _src/code/policy_gradients/loss.py 的 approx_kl1/2/3
+    """
+    # Schulman 记号: log_rho = log q - log p = log pi_ref - log pi_theta
+    log_rho = logp_ref - logp
+
+    if estimator == "k1":                       # 无偏，高方差，可为负
+        kl = -log_rho
+    elif estimator == "k2":                     # 有偏，低方差，恒 &gt;= 0
+        kl = 0.5 * log_rho.pow(2)
+    elif estimator == "k3":                     # 无偏 + 恒 &gt;= 0（默认）
+        kl = log_rho.exp() - 1 - log_rho
+    else:
+        raise ValueError(estimator)
+
+    return kl * mask
+
+
+def masked_mean(t, mask, dim=-1, eps=1e-8):
+    """只在 mask=1 的位置上求平均（照抄 loss.py）"""
+    return (t * mask).sum(dim) / mask.sum(dim).clamp_min(eps)</code></pre>
+
+<div class="box pitfall">
+<span class="box-title">常见误区：符号搞反了</span>
+<p>这是 KL 惩罚实现里最高频的 bug，而且它<strong>不会崩</strong>，只会让训练悄悄变坏。因为 $\log\rho$ 和 $-\log\rho$ 都是形状相同的张量，代码跑得通，loss 有数，只是符号反了——本该把模型拉回参考模型的项，变成了推着模型往外跑。</p>
+<p>两条几乎零成本的自检：</p>
+<ol>
+<li><strong>$k_3$ 必须逐元素非负。</strong>加一行 <code>assert (kl &gt;= -1e-6).all()</code>，符号反了立刻炸。</li>
+<li><strong>训练开始时 KL 必须≈0 然后单调爬升。</strong>第 0 步 $\pi_\theta$ 和 $\pi_{\text{ref}}$ 是同一份权重，KL 应该精确是 0（浮点误差量级）。如果它一开始就不是 0，说明你的 policy 和 ref 的前向路径不一致（chat template、attention mask、dtype、或者 dropout 忘了关）。如果它是负的并且越来越负，符号反了。</li>
+</ol>
+<p>另外注意 $k_3$ 里有个 <code>exp</code>。当策略和参考模型差得很远时 $\log\rho$ 可能是很大的正数，<code>exp</code> 会溢出。在长序列 + 无 KL 约束跑飞的场景下，你会先看到 KL 变成 <code>inf</code> 再看到 loss 变 <code>nan</code>。这其实是个有用的警报器。</p>
+</div>
+
+<h3>序列级还是 token 级？</h3>
+
+<p>还有一个容易忽略的自由度：算完逐 token 的 $k$ 之后，怎么聚合。三种常见做法——</p>
+
+<ul>
+<li><strong>逐 token 求和</strong>（$\sum_t k_t$）：得到序列级的 KL，量纲上和「整条 completion 的 log 概率差」一致。长回复的 KL 天然更大，所以它<strong>隐含地惩罚长度</strong>。</li>
+<li><strong>逐 token 求均值</strong>（<code>masked_mean</code>，loss.py 的做法）：每条序列贡献相同权重，与长度解耦。</li>
+<li><strong>全 batch token 级均值</strong>（先求和再除以 batch 内总 token 数，DAPO 风格）：长序列的每个 token 权重相同。</li>
+</ul>
+
+<p>这三种选择会改变 $\beta$ 的有效量级，差异可以到几十倍。所以<strong>跨代码库照抄 $\beta$ 是没有意义的</strong>——必须先确认对方的聚合方式和你一样。这也是下一节要展开的话题之一。</p>
+</section>
+
+<section>
+<h2>4. 加在奖励里，还是加在损失里？</h2>
+
+<p>这是一个在论文里几乎从不明说、但在代码里必须二选一的问题。原始公式写的是 $r = r_\theta - \beta\,\mathcal{D}_{\text{KL}}$——KL 被减在<strong>奖励</strong>上。但打开 2025 年之后的任何一个 GRPO 实现，你会看到 KL 是作为<strong>损失的一项</strong>直接加上去的。这两者不等价。</p>
+
+<h3>写法 A：把 KL 塞进奖励</h3>
+
+<p>这是 InstructGPT / 经典 PPO-RLHF 的做法。每个 token 位置 $t$ 都有一个奖励：</p>
+
+$$
+\tilde r_t = \underbrace{\mathbb{1}[t = T]\cdot r_\theta(x, y)}_{\text{只在最后一个 token 给}} \;-\; \beta\, k_t
+$$
+
+<p>其中 $k_t$ 是第 3 节那个逐 token 的 KL 估计。注意奖励模型只在序列结束时给一个标量分数（稀疏奖励），而 KL 惩罚是<strong>逐 token 稠密</strong>的。这个 $\tilde r_t$ 序列随后被送进 GAE 算优势：</p>
+
+$$
+\hat A_t = \sum_{l=0}^{T-t-1}(\gamma\lambda_{\text{GAE}})^{l}\,\delta_{t+l},\qquad \delta_t = \tilde r_t + \gamma V(s_{t+1}) - V(s_t)
+$$
+
+<p>KL 惩罚在这里的效果是<strong>会向前传播</strong>的：位置 $t$ 上的一次大 KL，通过 GAE 的折扣求和，会压低 $t$ 之前所有位置的优势。直觉上这是对的——「你在第 300 个 token 上写出了参考模型绝不会说的话」这件事，应该让导致它的前 299 个 token 也一起负责。</p>
+
+<h3>写法 B：把 KL 加进损失</h3>
+
+<p>这是 GRPO 及其后继者的做法，也是 <code>_src/code/policy_gradients/loss.py</code> 里的写法：</p>
+
+<pre><code># 摘自 _src/code/policy_gradients/loss.py 的 GRPOLoss.forward
+ratio = (log_probs - experience.log_probs_old).exp()
+unclipped = ratio * experience.advantages
+clipped   = ratio.clamp(1 - clip_eps_lo, 1 + clip_eps_hi) * experience.advantages
+policy_loss = -torch.min(unclipped, clipped)
+
+if self.beta:                                   # beta = 0 时整块跳过
+    kl_loss = get_approx_kl(self.kl_estimator, log_probs,
+                            experience.log_probs_ref, experience.action_mask)
+else:
+    kl_loss = torch.tensor(0.0, device=log_probs.device)
+
+loss = policy_loss + self.beta * kl_loss
+loss = masked_mean(loss, mask=experience.action_mask, dim=-1).mean(dim=0)</code></pre>
+
+<p>这里的 <code>advantages</code> 是<strong>纯任务奖励</strong>算出来的（GRPO 里是组内标准化的奖励），KL 完全不参与优势计算，只是在最后作为一个独立的正则项加到损失上。</p>
+
+<div class="box math">
+<span class="box-title">推导：两种写法的梯度不一样</span>
+<p>写法 B 的 KL 项对参数的梯度是直接的：</p>
+$$
+\nabla_\theta\,\beta\,\E\big[k_3\big] = \beta\,\E_{y\sim\pi_\theta}\Big[\big(1 - \rho\big)\,\nabla_\theta \log \pi_\theta(y_t\mid\cdot)\Big]\Big|_{\rho = \pi_{\text{ref}}/\pi_\theta}
+$$
+<p>（用 $\nabla_\theta \log\rho = -\nabla_\theta\log\pi_\theta$ 和链式法则；$\rho$ 本身也依赖 $\theta$。）这是一个<strong>只作用在当前 token</strong> 的力：$\rho &lt; 1$（策略比参考更自信）时系数为正，损失上升，把该 token 的概率压回去。</p>
+<p>写法 A 的 KL 项经过 GAE 之后，梯度里带上了 $\gamma\lambda_{\text{GAE}}$ 的折扣求和，还要穿过 value function 的估计误差。它作用在<strong>整条前缀</strong>上，但也因此继承了 value function 的所有噪声。</p>
+<p>还有一个微妙但重要的差别：写法 A 里 KL 惩罚被 PPO 的 <strong>clip 保护</strong>着（因为它进了优势，而优势要乘 clip 过的 ratio）；写法 B 里 KL 项<strong>不受 clip 约束</strong>，是一个每步都足额生效的力。这让写法 B 的 $\beta$ 在数值上更「实在」，也更好调。</p>
+</div>
+
+<h3>该选哪个</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>A：加在奖励里</th><th>B：加在损失里</th></tr></thead>
+<tbody>
+<tr><td>典型算法</td><td>PPO-RLHF（InstructGPT、TRL 早期 <code>PPOTrainer</code>）</td><td>GRPO、GSPO、CISPO、SAPO、RLOO（open-instruct、大多数现代库）</td></tr>
+<tr><td>需要 value function</td><td>是（KL 要经过 GAE）</td><td>否</td></tr>
+<tr><td>惩罚的作用范围</td><td>向前传播到整条前缀</td><td>只作用在产生偏差的那个 token</td></tr>
+<tr><td>是否被 clip 保护</td><td>是</td><td>否</td></tr>
+<tr><td>$\beta$ 的可解释性</td><td>差（被 GAE 和 value 缩放搅在一起）</td><td>好（直接是「1 nat 的 KL 值多少 loss」）</td></tr>
+<tr><td>关掉的代价</td><td>要改奖励拼装逻辑</td><td>一行 <code>beta = 0</code>，连参考模型的前向都省了</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>现代实现倒向 B 有两个原因。一是 GRPO 这一系根本没有 value function，写法 A 的载体消失了。二是 B 让 $\beta = 0$ 变成一个<strong>真正免费的开关</strong>——注意上面代码里 <code>if self.beta:</code> 那个判断，$\beta = 0$ 时连 <code>get_approx_kl</code> 都不调用。再往上一层，如果整个配方都不用 KL，你可以直接<strong>不加载参考模型</strong>，省下一整份权重的显存和每步一次的前向。对 70B+ 的模型来说这不是小钱。</p>
+
+<div class="box tip">
+<span class="box-title">工程账</span>
+参考模型的成本可以量化：<strong>显存</strong>上多一份权重（推理精度即可，bf16 下 7B 约 14 GB、70B 约 140 GB，且不需要优化器状态和梯度）；<strong>算力</strong>上每个训练 batch 多一次前向（约占策略模型「一次前向 + 一次反向」的 25–33%）。<br>
+两个常见优化：(1) 参考模型是<strong>冻结</strong>的，所以 <code>ref_logprobs</code> 可以在 rollout 阶段一次性算完存进 buffer（<code>loss.py</code> 里的 <code>experience.log_probs_ref</code> 就是这么来的），而不是在每个 PPO inner epoch 里重算；(2) 如果 rollout 引擎（vLLM/SGLang）和参考模型是同一份权重，理论上可以复用采样时顺带返回的 logprob——但要小心，推理引擎和训练框架的 logprob 常常对不齐（不同的 kernel、不同的数值精度），这个不一致本身就是第 10 节的主题。
+</div>
+</section>
+
+<section>
+<h2>5. 系数 β 怎么定：从反馈控制器回到常数</h2>
+
+<h3>一开始它不是常数</h3>
+
+<p>把 LLM 拉进 RLHF 的第一篇论文（<a href="https://arxiv.org/abs/1909.08593">Fine-Tuning Language Models from Human Preferences, Ziegler et al., 2019</a>）并<strong>没有</strong>固定 $\beta$。它做的事情更有工程味道：先定一个<strong>目标 KL</strong>（$\text{KL}_{\text{target}}$），然后用一个反馈控制器去追这个目标。</p>
+
+$$
+e_t = \operatorname{clip}\!\left(\frac{\mathcal{D}_{\text{KL}}(\pi_t, \pi_{\text{ref}}) - \text{KL}_{\text{target}}}{\text{KL}_{\text{target}}},\; -0.2,\; 0.2\right), \qquad \beta_{t+1} = \beta_t\big(1 + K_\beta\, e_t\big)
+$$
+
+<p>逐项拆解：</p>
+
+<ul>
+<li>$e_t$ 是<strong>相对误差</strong>——当前 KL 超出目标的比例。用相对量而不是绝对量，是为了让控制器在不同 KL 量级下行为一致。</li>
+<li><code>clip</code> 到 $\pm 0.2$：单步最多认为「超了 20%」或「低了 20%」，防止某一步的 KL 尖峰把 $\beta$ 直接打飞。</li>
+<li>$\beta$ 的更新是<strong>乘性</strong>的（$\beta \leftarrow \beta(1 + K_\beta e)$），作者称之为「对数空间的比例控制器」。乘性更新的好处是 $\beta$ 恒为正，且在数量级之间平滑移动——$\beta$ 从 0.01 调到 0.1 和从 1 调到 10 是同一件事。</li>
+<li>$K_\beta = 0.1$ 是增益。KL 超标 20%（$e = 0.2$），$\beta$ 单步涨 2%。这是一个刻意调得很慢的控制器——它要跟踪的是趋势，不是噪声。</li>
+</ul>
+
+<p>这个设计的实际价值在讲座里被点了出来：<strong>不同随机种子的 run 会落在同一个 KL 预算上，实验因此可比。</strong>这是一个被严重低估的好处。如果你固定 $\beta$，不同 seed / 不同数据混合的 run 会跑出完全不同的 KL 距离，你根本不知道 A 比 B 好是因为方法好还是因为它单纯跑得更远。固定 KL 预算之后，比较才有意义。</p>
+
+<p>这个想法比 RLHF 老：PPO 原论文本身就有一个<strong>自适应 KL 惩罚</strong>的变体（KL 超过目标 1.5 倍就把 $\beta$ 翻倍，低于目标 1.5 分之一就减半）；受约束 RL 领域后来把这个框架讲得更明确，直接上了 <strong>PID 控制器</strong>（<a href="https://arxiv.org/abs/2007.03964">Responsive Safety in RL by PID Lagrangian Methods, Stooke et al., 2020</a>）——比例项管当前误差，积分项消除稳态偏差，微分项抑制超调。这不是巧合：「在满足约束的前提下最大化奖励」是拉格朗日对偶问题，而 $\beta$ 就是那个拉格朗日乘子，乘子的更新天然是一个控制问题。</p>
+
+<h3>现代实践：静态小 $\beta$，或者干脆是 0</h3>
+
+<p>钟摆又摆了回来。TRL 的 <code>AdaptiveKLController</code> 在现代重写里被<strong>删掉了</strong>；open-instruct 今天用的是一个静态的 <code>beta = 0.05</code>，直接加在损失里（第 4 节的写法 B）。而在大量 RLVR 推理配方里，$\beta$ 干脆是 0——本仓库 <code>_src/code/policy_gradients/configs/</code> 下的 GRPO、GSPO、CISPO、SAPO、DAPO、RLOO 配置<strong>全部默认 <code>beta: 0.0</code></strong>。</p>
+
+<p>为什么会这样？</p>
+
+<ol>
+<li><strong>可验证奖励难以 hack。</strong>数学答案对就是对，代码单测过就是过。过优化的压力从「奖励模型被骗」变成了「格式坍缩 / 语言漂移」，而这类问题用别的手段（格式奖励、语言一致性检查、长度惩罚）更直接。</li>
+<li><strong>KL 惩罚要花钱买。</strong>它拖慢学习，压低最终分数。当过优化不是主要矛盾时，这笔钱就白花了。</li>
+<li><strong>自适应控制器多了两个超参</strong>（$\text{KL}_{\text{target}}$ 和 $K_\beta$），而且引入了训练动力学上的耦合。当大家发现「静态小 $\beta$ 已经够用」之后，简化就发生了。</li>
+</ol>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+一个真实的观测点：在 OLMo-2-7B 直接对 <strong>base 模型</strong>跑 GRPO（R1-Zero 风格，没有 SFT）的公开 run 里，$\beta = 0$，跑了约 100 万个 episode。可验证奖励持续爬升，而记录下来的「到参考模型的 KL」先上升然后在一个区间里游走。<strong>作者把这个形状称为「健康」</strong>——注意，是在 $\beta = 0$、完全没有约束的情况下 KL 自己稳住的。这正好预告了第 8 节的结论：on-policy RL 有内建的刹车，KL 惩罚不是唯一的那个。<br><br>
+另一个真实的取舍来自 TMax（终端 agent 配方）：团队实测发现<strong>一个小的 KL 能减轻坍缩的严重程度，但会降低奖励</strong>——最终配方选了 $\beta = 0$。这句话值得反复读：正则化不是免费的，它是一笔在「稳定性」和「性能」之间的交易，而交易是否划算取决于你的失败模式有多致命。
+</div>
+
+<h3>数量级速查</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>场景</th><th>典型 $\beta$</th><th>备注</th></tr></thead>
+<tbody>
+<tr><td>PPO-RLHF（奖励模型，2022–2024 配方）</td><td>目标 KL 驱动的动态 $\beta$，或 0.01–0.1 量级的静态值</td><td>KL 加在奖励里；控制器 $K_\beta = 0.1$，误差 clip $\pm0.2$</td></tr>
+<tr><td>GRPO / open-instruct（有 KL 时）</td><td><code>0.05</code></td><td>静态，加在损失里，$k_3$ 估计器</td></tr>
+<tr><td>RLVR 推理配方</td><td><code>0.0</code></td><td>大多数现代开源配置的默认值</td></tr>
+<tr><td>Agentic / 工具使用配方（2026）</td><td><code>0.0</code>，且常常连参考模型都不加载</td><td>约束改到采样分布上，见第 10 节</td></tr>
+<tr><td>DPO 系（<a href="ch08.html">第 8 章</a>）</td><td>0.01–0.1</td><td><strong>完全是另一回事</strong>，见下方警告</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box warn">
+<span class="box-title">注意：DPO 的 $\beta$ 和 RL 的 $\beta$ 不是同一个东西</span>
+两者用同一个字母，含义相关但作用机制完全不同。RL 里的 $\beta$ 是一个<strong>显式惩罚项的价格</strong>，你可以把它设成 0，KL 项就消失了。DPO 里的 $\beta$ 出现在 $\beta\log\frac{\pi_\theta}{\pi_{\text{ref}}}$ 这个<strong>隐式奖励</strong>的定义里——它是把「KL 约束下的最优策略」反解出来时留下的那个温度，你没法把它设成 0（会除零）。数值上，DPO 的 $\beta$ 越<strong>小</strong>意味着允许偏离参考模型越<strong>远</strong>（因为隐式奖励 $r = \beta\log\frac{\pi_\theta}{\pi_{\text{ref}}}$ 要达到同样大小需要更大的 log 比值）；RL 的 $\beta$ 越小则是惩罚越轻。方向恰好相反，但结论一致：<strong>$\beta$ 小 = 允许跑得远</strong>。
+</div>
+
+<h3>调 $\beta$ 的实操流程</h3>
+
+<p>如果你确实需要一个非零的 $\beta$，一个可操作的做法是：</p>
+
+<ol>
+<li><strong>先跑 $\beta = 0$</strong>，把 KL 曲线记下来。你需要知道「不加约束时这个任务会跑多远」这个基线。</li>
+<li><strong>确定你的 KL 预算。</strong>看 $\beta = 0$ 那条 run 在什么 KL 值附近开始出现质量退化（读 rollout 样本，别只看奖励），把这个值的一半左右定为目标。</li>
+<li><strong>用「KL 项占 loss 的比例」反推 $\beta$。</strong>希望 KL 惩罚在训练中期贡献大约 5–20% 的总损失量级。已知目标 KL 和 policy loss 的量级，$\beta$ 就基本被定死了，不需要网格搜索一个数量级。</li>
+<li><strong>确认聚合方式。</strong>第 3 节末尾提过：序列级求和 vs token 级均值，会让同一个 $\beta$ 的有效强度差几十倍。从别的代码库抄 $\beta$ 之前，先对齐这一点。</li>
+</ol>
+</section>
+
+<section>
+<h2>6. 参考模型：选谁、要不要更新、代价是多少</h2>
+
+<p>KL 惩罚里有两个自由度，$\beta$ 只是其中一个。另一个是 $\pi_{\text{ref}}$ 本身——它在论文里通常被一句「the SFT checkpoint」带过，但这个选择实际影响很大。</p>
+
+<h3>参考模型在约束什么</h3>
+
+<p>原文给的直觉很朴素：<strong>你正在训练的这个模型有一种「风格」，而你希望留在那种风格附近。</strong>注意这句话里的「风格」不是修辞——参考模型约束的确实主要是<em>分布层面的东西</em>：句长、句式、markdown 使用习惯、拒答倾向、语言选择、特殊 token 的使用频率。它不太约束「知识对不对」（那是奖励信号的活儿），但它非常有效地约束「话说得像不像人话」。</p>
+
+<p>这解释了参考模型选谁的第一原则：<strong>选那个你满意其行为分布的 checkpoint</strong>。</p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>参考模型选择</th><th>什么时候用</th><th>后果</th></tr></thead>
+<tbody>
+<tr><td><strong>SFT checkpoint</strong>（最常见）</td><td>标准 RLHF：SFT → RM → RL</td><td>约束模型保持 SFT 建立的对话格式与语气。$\pi_{\text{ref}} = \pi_{\text{init}}$，训练第 0 步 KL 精确为 0</td></tr>
+<tr><td><strong>上一轮 RL checkpoint</strong></td><td>多轮迭代式 RLHF（收集新偏好数据 → 再训一轮）</td><td>每轮只约束「相对上一轮别跑太远」，允许总体漂移累积到很远。这是让模型在多轮里持续进步的必要条件</td></tr>
+<tr><td><strong>base（预训练）模型</strong></td><td>R1-Zero 风格，直接对 base 做 RLVR</td><td>约束极弱（base 模型的分布很宽），实践中这类配方多半直接把 $\beta$ 设成 0</td></tr>
+<tr><td><strong>不设参考模型</strong></td><td>$\beta = 0$ 的 RLVR / agentic 配方</td><td>省一份权重和每步一次前向；靠隐式正则化（第 8 节）和采样分布约束（第 10 节）兜底</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>静态 vs 移动的参考模型</h3>
+
+<p>标准做法是<strong>冻结</strong>：$\pi_{\text{ref}}$ 从头到尾是同一份权重。这带来一个必然的动力学——随着训练进行，KL 单调（或近似单调）增长，惩罚项越来越大，最终把奖励的增益抵消掉，训练自然停在某个平衡点。这个平衡点就是你的 KL 预算。</p>
+
+<p>另一种做法是<strong>周期性更新参考模型</strong>：每 $N$ 步把当前策略拷贝成新的 $\pi_{\text{ref}}$。这时 KL 惩罚变成了一个「信赖域」——它只约束<em>每段区间内</em>的变化速度，不约束总位移。</p>
+
+<div class="box math">
+<span class="box-title">推导：移动参考模型 ≠ 更松的静态约束</span>
+<p>假设参考模型每 $N$ 步刷新一次，每段内策略移动了 $\epsilon$ 的 KL。经过 $M$ 段之后，总位移<strong>不是</strong> $M\epsilon$——KL 不满足三角不等式，无法这样累加。但有一个直觉上正确的图景：静态参考模型给的是一个<strong>以起点为球心的球</strong>，模型被困在球内；移动参考模型给的是<strong>每步步长的上限</strong>，模型可以沿着任意路径走到任意远，只是不能瞬移。</p>
+<p>这两种约束对付的是不同的失败模式。静态球对付的是「模型总体上离人类语言太远了」；步长上限对付的是「单次更新太大导致优化崩掉」。PPO 的 clip 本质上属于后者（它约束的是 $\pi_\theta$ 与 <em>rollout 时的</em> $\pi_{\text{old}}$ 的比值，而 $\pi_{\text{old}}$ 每个 batch 都在移动）。</p>
+<p>所以一个完整的现代 RL 训练里其实<strong>同时有两层约束</strong>：clip / trust region 管步长（永远开着），KL-to-ref 管总位移（可以关掉）。把它们混为一谈是常见的理解错误。</p>
+</div>
+
+<h3>参考模型的工程细节</h3>
+
+<p>几个在实现时必须处理的点：</p>
+
+<ul>
+<li><strong>ref logprob 在 rollout 阶段就算好。</strong>参考模型是冻结的，同一批数据的 <code>ref_logprobs</code> 不会变。所以标准做法是在生成完 rollout、构造 <code>Experience</code> buffer 时就把它算完存进去（<code>loss.py</code> 里 <code>experience.log_probs_ref</code> 的来源），而不是在每个 inner epoch 的 loss 计算里重复前向。PPO 类算法一批数据要走 2–4 个 inner epoch，这一优化能省下 2–4 倍的参考模型算力。</li>
+<li><strong>dropout 必须关。</strong>参考模型永远是 <code>eval()</code> 模式。策略模型在训练时如果开着 dropout，同一个序列在 policy 和 ref 下的 logprob 会有随机差异，直接污染 KL。现代 LLM 训练一般不开 dropout，但混合精度、attention kernel 的选择（FlashAttention vs SDPA）同样会引入不一致——第 0 步 KL 不为 0 就是这个问题的体检指标。</li>
+<li><strong>参考模型可以放在别的设备 / 用低精度。</strong>它不需要梯度和优化器状态，只需要一次前向。常见做法包括：把它 offload 到 CPU 分片、和 rollout 引擎共用一份权重、或者用 int8/fp8 加载。用低精度要谨慎——KL 是两个大数相减得到的小数，参考模型的精度损失会被放大。</li>
+<li><strong>LoRA 的特殊便利。</strong>如果策略是在参考模型上加 LoRA 训的，那么「参考模型」就是<strong>关掉 adapter 的同一个模型</strong>。不需要第二份权重，只需要两次前向（一次开 adapter、一次关）。这是显存受限时非常实用的技巧。</li>
+</ul>
+
+<h3>DPO 系里的参考模型</h3>
+
+<p>直接对齐算法（Direct Alignment Algorithms, DAA）也要参考模型，但它出现在<a href="ch08.html">损失函数的定义里</a>而不是作为一个可加的惩罚项：</p>
+
+$$
+\mathcal{L}_{\text{DPO}} = -\log\sigma\!\left(\beta\log\frac{\pi_\theta(y_w\mid x)}{\pi_{\text{ref}}(y_w\mid x)} - \beta\log\frac{\pi_\theta(y_l\mid x)}{\pi_{\text{ref}}(y_l\mid x)}\right)
+$$
+
+<p>因为 DPO 是完全 off-policy 的（数据是固定的偏好对），$\pi_{\text{ref}}$ 在这些数据上的 logprob 可以<strong>在训练开始前一次性预计算并缓存</strong>，训练时连参考模型都不用加载。这是 DPO 相比 PPO 在工程上便宜得多的原因之一。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区：参考模型 ≠ 初始策略</span>
+在标准配方里 $\pi_{\text{ref}} = \pi_{\text{init}}$，两者是同一份权重，所以很容易把它们当成一个概念。但它们扮演的角色不同：<strong>$\pi_{\text{init}}$ 是优化的起点</strong>（决定了梯度下降从哪里出发），<strong>$\pi_{\text{ref}}$ 是约束的锚点</strong>（决定了惩罚项往哪拉）。它们可以不同——比如你可以从一个已经 RL 过一轮的 checkpoint 出发（$\pi_{\text{init}}$ = 轮次 2 的模型），但把锚点仍然设在最初的 SFT 模型上（$\pi_{\text{ref}}$ = SFT），来防止多轮迭代的累积漂移。这时训练第 0 步的 KL 就<strong>不是 0</strong>，而是一个正数——这是预期行为，不是 bug。
+</div>
+</section>
+
+<section>
+<h2>7. 优化的形状：RL 是反向 KL，SFT 是前向 KL</h2>
+
+<p>前面六节讲的都是<strong>你主动加上去的惩罚</strong>：一个带系数的项，可以调大调小，可以关掉。这一节讲的是另一件事——<strong>优化器本身的形状</strong>。事实证明，SFT 和 RL 这两个我们天天用的目标函数，在数学上恰好就是 KL 散度的两个方向。而「方向」这件事，完全由<strong>样本从哪来</strong>决定。</p>
+
+<h3>SFT 就是前向 KL</h3>
+
+<p>设数据分布为 $\pi_\star$（在 SFT 语境下就是训练集里那些人写/模型写的 completion 的分布），我们训练的策略是 $\pi_\theta$。前向 KL 的定义是：</p>
+
+$$
+\mathcal{D}_{\text{KL}}(\pi_\star \Vert \pi_\theta) = \E_{(x,y)\sim\mathcal{D}}\big[\log\pi_\star(y\mid x) - \log\pi_\theta(y\mid x)\big]
+$$
+
+<p>把期望拆成两项：</p>
+
+$$
+= \underbrace{\E_{(x,y)\sim\mathcal{D}}\big[\log\pi_\star(y\mid x)\big]}_{=\,-H(\pi_\star),\ \text{与}\ \theta\ \text{无关}} \;-\; \E_{(x,y)\sim\mathcal{D}}\big[\log\pi_\theta(y\mid x)\big]
+$$
+
+<p>第一项只依赖数据分布，是它的负熵，对 $\theta$ 是常数。第二项加个负号就是<strong>负对数似然</strong>，也就是标准的 SFT 交叉熵损失。于是</p>
+
+$$
+\mathcal{D}_{\text{KL}}(\pi_\star \Vert \pi_\theta) = \underbrace{-H(\pi_\star)}_{\text{const}} + \mathcal{L}_{\text{SFT}}(\theta) \;\propto\; \mathcal{L}_{\text{SFT}}(\theta)
+$$
+
+<p>常数不影响梯度也不影响最小值点，所以<strong>最小化 SFT 损失，字面意义上就是最小化到数据分布的前向 KL</strong>。这不是类比，是恒等式。</p>
+
+<h3>带惩罚的 RL 就是反向 KL</h3>
+
+<p>从我们的 RL 训练器实际优化的那个目标出发：</p>
+
+$$
+\max_\pi\; \mathcal{J}_{\text{RL}}(\theta) = \E_{x\sim\mathcal{D},\, y\sim\pi(\cdot\mid x)}\big[r(x,y)\big] - \beta\,\mathcal{D}_{\text{KL}}\big(\pi(\cdot\mid x)\,\Vert\,\pi_{\text{ref}}(\cdot\mid x)\big)
+$$
+
+<p>除以 $-\beta$ 把最大化变成最小化，并把两项并进一个期望：</p>
+
+$$
+= \min_\pi\; \E_{x\sim\mathcal{D},\, y\sim\pi(\cdot\mid x)}\left[\log\frac{\pi(y\mid x)}{\pi_{\text{ref}}(y\mid x)} - \frac{1}{\beta}r(x,y)\right]
+$$
+
+<p>引入配分函数 $Z(x) = \sum_y \pi_{\text{ref}}(y\mid x)\exp\!\big(\tfrac{1}{\beta}r(x,y)\big)$，加一项减一项 $\log Z(x)$，括号里的东西就变成了一个完整的 KL：</p>
+
+$$
+= \min_\pi\; \E_{x\sim\mathcal{D}}\left[\mathcal{D}_{\text{KL}}\!\left(\pi(\cdot\mid x)\;\middle\Vert\;\tfrac{1}{Z(x)}\pi_{\text{ref}}(\cdot\mid x)\exp\!\big(\tfrac{1}{\beta}r(x,y)\big)\right) - \log Z(x)\right]
+$$
+
+<p>$\log Z(x)$ 不依赖 $\pi$，而 KL 非负且仅在两分布相等时为零。所以最优策略有<strong>闭式解</strong>：</p>
+
+$$
+\pi_\star(y\mid x) = \frac{1}{Z(x)}\,\pi_{\text{ref}}(y\mid x)\,\exp\!\left(\frac{1}{\beta}r(x,y)\right)
+$$
+
+<div class="box tip">
+<span class="box-title">直觉：$\pi_\star$ 是「被奖励掰弯的参考模型」</span>
+读这个式子的正确方式：拿 $\pi_{\text{ref}}$，把每条 completion 的概率乘上 $\exp(r/\beta)$，再归一化（$Z(x)$ 只干归一化这一件事）。这个「掰弯」（tilt）把概率质量往高奖励的 completion 那边推，但<strong>始终待在参考模型的支撑集内</strong>——参考模型概率为 0 的地方，乘任何数还是 0。$\beta$ 大则几乎不掰弯（$\exp(r/\beta) \to 1$），$\beta$ 小则质量全部集中到最高奖励的那几条上。<br><br>
+这个式子读者应该已经见过：它就是<a href="ch08.html">第 8 章</a> DPO 推导的起点。DPO 做的事情是把它反解成 $r = \beta\log\frac{\pi_\star}{\pi_{\text{ref}}} + \beta\log Z(x)$，然后代进 Bradley-Terry 损失里让 $Z(x)$ 消掉。<strong>同一个式子，两种用法。</strong>
+</div>
+
+<div class="box math">
+<span class="box-title">推导：把 RL 目标写成一个反向 KL</span>
+<p>把 $\log\pi_\star(y\mid x) = \log\pi_{\text{ref}}(y\mid x) - \log Z(x) + \tfrac{1}{\beta}r(x,y)$ 代进 $\mathcal{D}_{\text{KL}}(\pi_\theta\Vert\pi_\star)$：</p>
+$$
+\begin{aligned}
+\mathcal{D}_{\text{KL}}(\pi_\theta \Vert \pi_\star)
+&= \E_{x\sim\mathcal{D},\,y\sim\pi_\theta}\big[\log\pi_\theta(y\mid x) - \log\pi_\star(y\mid x)\big] \\[2pt]
+&= \E_{x,\,y\sim\pi_\theta}\Big[\log\pi_\theta - \log\pi_{\text{ref}} + \log Z(x) - \tfrac{1}{\beta}r(x,y)\Big] \\[2pt]
+&= -\tfrac{1}{\beta}\E_{x,y}\big[r(x,y)\big] + \mathcal{D}_{\text{KL}}\big(\pi_\theta \Vert \pi_{\text{ref}}\big) + \underbrace{\log Z(x)}_{\text{const}} \\[2pt]
+&\propto -\tfrac{1}{\beta}\,\mathcal{J}_{\text{RL}}(\theta)
+\end{aligned}
+$$
+<p>于是</p>
+$$
+\boxed{\;\max_\theta\,\mathcal{J}_{\text{RL}}(\theta) \iff \min_\theta\,\mathcal{D}_{\text{KL}}(\pi_\theta\Vert\pi_\star)\;}
+$$
+<p>注意这个结论的强度：带 KL 惩罚的 RL 不只是「用到了一个反向 KL」，它<strong>整个目标函数就是一个反向 KL</strong>，指向那个奖励倾斜后的参考策略。</p>
+<p><strong>成立条件要说清楚</strong>：这个等价性需要 KL 惩罚在优化目标里（$\beta > 0$）。$\beta = 0$ 的 RLVR 配方不满足这个等式——但正如第 8 节要讲的，on-policy 采样<em>本身</em>仍然把 RL 偏向了 KL 最小的解。</p>
+</div>
+
+<h3>两个方向的数值行为</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>前向 KL $\mathcal{D}_{\text{KL}}(\pi_\star\Vert\pi_\theta)$ = SFT</th><th>反向 KL $\mathcal{D}_{\text{KL}}(\pi_\theta\Vert\pi_\star)$ = RL</th></tr></thead>
+<tbody>
+<tr><td>样本来自</td><td><strong>目标</strong>（固定数据集 / 教师模型）</td><td><strong>策略自己</strong></td></tr>
+<tr><td>on/off-policy</td><td>off-policy</td><td>on-policy</td></tr>
+<tr><td>什么时候损失爆炸</td><td>目标有质量而 $\pi_\theta\to 0$ 的地方，$\log\frac{\pi_\star}{\pi_\theta}\to\infty$</td><td>$\pi_\theta$ 有质量而 $\pi_\star\to 0$ 的地方</td></tr>
+<tr><td>行为</td><td><strong>mass-covering</strong>：必须摊开去覆盖目标的每一个模态</td><td><strong>mode-seeking</strong>：可以只占住一个高奖励模态，无视其余</td></tr>
+<tr><td>$\pi_\theta \approx 0$ 的区域</td><td>贡献巨大损失</td><td>几乎不贡献损失（被自己的概率加权掉了）</td></tr>
+</tbody>
+</table>
+</div>
+
+<p>反向 KL 的 mode-seeking 来自一个很简单的事实：期望是<strong>按 $\pi_\theta$ 自己的概率加权</strong>的。$\pi_\theta(y\mid x)\approx 0$ 的区域，无论 $\pi_\star$ 在那里有多少质量，对损失的贡献都接近 0。模型「看不见」自己不会生成的东西。而前向 KL 的期望按 $\pi_\star$ 加权，模型在目标有质量的地方必须跟上，否则损失发散。</p>
+
+<figure>
+<img src="images/distillation_directionality_tikz.png" alt="蒸馏中前向 KL 与反向 KL 的方向对比">
+<figcaption>同样的两个方向，在<a href="ch07.html">第 7 章</a>的蒸馏语境里已经出现过一次：离线知识蒸馏 / SFT 是前向 KL（期望对教师取，学生必须覆盖教师可能说的一切），on-policy 蒸馏是反向 KL（期望对学生取，学生只被自己说错的地方惩罚）。<strong>后训练的数学在不断重复自己</strong>：只要你从「谁采样」这个问题入手，SFT、蒸馏、RL 的差异就都落在同一条轴上了。第 7 章把「为什么反向 KL 更好」这个问题留到了本章。</figcaption>
+</figure>
+
+<div class="box key">
+<span class="box-title">这一节的一句话</span>
+「SFT 还是 RL」这个问题，剥掉所有工程外壳之后就是<strong>「样本从数据来，还是从模型自己来」</strong>。这一个选择决定了 KL 的方向，KL 的方向决定了 mass-covering 还是 mode-seeking，而这个性质决定了下一节要讲的一切——遗忘、泛化、以及为什么 RL 就算不加任何惩罚也比 SFT 温和。
+</div>
+</section>
+
+<section>
+<h2>8. 隐式正则化：为什么 RL 忘得比 SFT 少</h2>
+
+<p>前面所有内容讲的都是<strong>显式</strong>正则化——KL 惩罚、预训练梯度、margin loss，都是你手动写进目标函数的东西。但 2025–2026 年积累起来的一批实证工作揭示了另一件事：<strong>基于 RL 的后训练自带一层隐式正则化</strong>。这层保护来自 on-policy 优化的结构本身，不依赖任何显式工具——没有 KL 惩罚、没有 replay buffer，它照样在。</p>
+
+<h3>SFT 记忆，RL 泛化</h3>
+
+<p>后训练社区一个核心问题是：在单个任务上训练时，模型学到的是一条<strong>可迁移的规则</strong>，还是只是<strong>背下了训练分布的表面模式</strong>？<a href="https://arxiv.org/abs/2501.17161">SFT Memorizes, RL Generalizes（Chu et al., 2025）</a>用一个受控实验直接回答了这个问题：把后训练方法（SFT vs RL）当成唯一变量，看分布外（out-of-distribution, OOD）泛化怎么变。</p>
+
+<p>两个环境都内建了「规则变体」，训练用一套规则，评测换另一套：</p>
+
+<ul>
+<li><strong>GeneralPoints</strong>：给四张扑克牌，用 $+ - \times \div$ 组合出目标数（默认 24）。OOD 测试换的是花牌计分规则——训练时 J/Q/K 都算 10，评测时 J=11、Q=12、K=13。</li>
+<li><strong>V-IRL</strong>：真实城市街景的视觉导航，模型按语言指令沿路线行进、识别沿途地标。OOD 把动作空间从<strong>绝对方向</strong>（north、east）切成<strong>相对方向</strong>（left、right）。</li>
+</ul>
+
+<p>结果在所有任务变体上一致：随着训练算力增加，<strong>RL 的 OOD 性能持续上升，SFT 的 OOD 性能持续下降</strong>——尽管 SFT 的分布内性能在涨。分化的幅度大得吓人：在纯语言输入的 V-IRL 上，OOD 逐步准确率从 80.8% 出发，<strong>RL 提升到 91.8%，SFT 崩塌到 1.3%</strong>。</p>
+
+<p>1.3% 这个数字值得停下来想一想。它不是「没学会新规则」——没学会的话应该退回到基础模型的水平（80.8%）。它是<strong>把基础模型原本就有的空间推理能力给毁了</strong>：模型退化成了一张从指令短语到绝对方向的查找表，一旦指令换成相对方向，查找表整个失效。</p>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+这个结论<strong>不是</strong>「SFT 没用、都该用 RL」。SFT 在分布内是提升的，而且很多场景下你要的就是分布内的行为（格式、语气、领域术语）。真正的结论是：<strong>SFT 的收益是局部的，代价是全局的</strong>——你在窄任务上拿到的分数，一部分是从模型的通用能力里挖出来的。当你只看目标任务的评测时，这笔交易看起来是白赚；当你上线之后发现别的能力退步了，才知道账在哪里。这也是<a href="ch14.html">第 14 章</a>「过优化」在 SFT 侧的对应物。
+</div>
+
+<h3>为什么方向决定了遗忘：多模态才是关键</h3>
+
+<p><a href="https://arxiv.org/abs/2510.18874">Retaining by Doing（Chen et al., 2025）</a>问的是互补的问题：<strong>顺序</strong>训练多个任务时，模型还记得原来会的东西吗？答案是 RL 在目标任务上收益相当或更高，同时遗忘显著更少。而解释就是第 7 节那两个 KL 方向。</p>
+
+<p>先说一个<strong>直觉上应该成立但实际是错的</strong>推理：前向 KL 是 mass-covering 的，所以 SFT 应该保住目标分布的所有模态、保留旧知识；反向 KL 是 mode-seeking 的，所以 RL 应该坍缩到一个高奖励模态、把别的都丢掉。因此 SFT 该忘得少。</p>
+
+<p>但事实恰好相反。问题出在那个推理<strong>默认策略是单模态的</strong>。预训练 LLM 里装着<em>无数个</em>模态。</p>
+
+<figure>
+<img src="images/retaining_by_doing_mode_intuition.png" alt="前向 KL 与反向 KL 在双模态分布上的遗忘动力学对比">
+<figcaption>把策略想象成有两个峰：左边的「旧」峰代表已有知识，右边的「新」峰对应目标任务。<strong>前向 KL（SFT，上排）</strong>要去覆盖目标分布，于是把策略拉扯变形，概率质量从旧峰那边被抽走——这就是遗忘。<strong>反向 KL（RL，下排）</strong>只需要在某个高奖励区域放上质量就够了，于是它把自己采样到的那个新峰往目标方向平移，<strong>完全不碰旧峰</strong>。图出自 Chen et al. 2025。</figcaption>
+</figure>
+
+<p>把这个图翻译成两句话：</p>
+
+<ul>
+<li><strong>SFT（前向 KL）</strong>：样本来自目标 $\pi_\star$——一个固定的人写数据集。对每条样本我们问：<em>我的模型给这个分配了多少概率？</em>模型从不生成任何东西，它只学着模仿。mass-covering 的压力迫使策略把概率质量重新摊开，从而破坏已有知识。</li>
+<li><strong>RL（反向 KL）</strong>：样本来自策略自己。对模型生成的每条 completion 我们问：<em>它离奖励最优策略有多近？</em>因为模型只在自己的生成结果上训练，更新<strong>被局限在它已经放了概率质量的地方</strong>——奖励信号告诉它这批生成里哪些该加强，概率往 $\pi_\star$ 挪，分布的其余部分纹丝不动。</li>
+</ul>
+
+<h3>RL's Razor：on-policy 采样本身就是正则化</h3>
+
+<p><a href="https://arxiv.org/abs/2509.04259">RL's Razor（Shenfeld, Pari &amp; Agrawal, 2026）</a>从另一个角度给出了互补的解释。它的出发点是：<strong>对任何一个新任务，都存在很多个能拿到高分的策略。</strong>那么优化器会挑哪一个？论断是：</p>
+
+<blockquote>在新任务的众多高奖励解中，RL 这类 on-policy 方法内在地偏向那些<strong>在 KL 意义上离原策略最近</strong>的解。</blockquote>
+
+<figure>
+<img src="images/rl_razor_motivation.png" alt="RL's Razor：RL 收敛到 KL 最小的高奖励解，因而保留更多旧任务能力">
+<figcaption>左：能解决新任务的策略构成一个集合，RL 收敛到其中离基础模型 KL 最近的那些点，SFT 没有这个偏好。右：在<strong>新任务性能相同</strong>的条件下比较，RL 的旧任务保留率更高。这张图的关键在于「matched new-task performance」——不是 RL 学得少所以忘得少，而是学同样多的前提下忘得少。图出自 Shenfeld et al., 2026（CC-BY）。</figcaption>
+</figure>
+
+<p>作者的核心实证结果是一个惊人简洁的关系：</p>
+
+$$
+\text{遗忘量} \approx f\!\left(\E_{x\sim\tau}\Big[\mathcal{D}_{\text{KL}}\big(\pi_0(\cdot\mid x)\,\Vert\,\pi(\cdot\mid x)\big)\Big]\right)
+$$
+
+<p>横跨多种 RL 和 SFT 的训练变体，遗忘量与「训练后策略 $\pi$ 相对初始策略 $\pi_0$ 的 KL 漂移」强相关，$R^2 = 0.96$。</p>
+
+<p>令人意外的地方在 <strong>KL 是在新任务的输入分布上量的</strong>，不是在旧任务的留出数据上。你只需要拿新任务的 prompt，跑一遍两个模型，算个 KL，就能预测模型在<em>完全没见过的旧任务</em>上会掉多少分。这在实践上是一个非常便宜的仪表：</p>
+
+<div class="box tip">
+<span class="box-title">可以直接用的实操</span>
+你在做领域微调，担心通用能力退化。传统做法是跑一整套通用评测（MMLU、IFEval、GSM8K……），每次几百到几千 GPU 小时。<strong>RL's Razor 给的替代方案</strong>：拿你自己的领域数据当 prompt，测量微调前后模型的 KL 漂移，用它当遗忘的代理指标。成本是一次前向，可以在每个 checkpoint 上算，能画成曲线实时监控。这不是替代评测，是给你一个可以<em>每步都看</em>的早期预警。
+</div>
+
+<h3>到底是哪个因素在起作用？</h3>
+
+<p>RL 和 SFT 差别很多，作者做了一个漂亮的消融，沿两条轴拆解：</p>
+
+<ol>
+<li><strong>数据是 on-policy 还是 offline</strong>——样本是模型自己生成的，还是外部给定的。</li>
+<li><strong>目标里有没有负梯度</strong>——RL 在样本得分低于基线时会有把概率<em>推离</em>该输出的梯度；SFT 只有正向强化（只在正确演示上提升概率）。</li>
+</ol>
+
+<p>结论非常干净：<strong>on-policy vs offline 完全解释了泛化性能的差异，负梯度没有可辨识的影响。</strong></p>
+
+<p>为什么？on-policy 方法采样的是模型<em>已经赋予了不可忽略概率</em>的输出，所以每一步更新天然被约束在当前分布附近——你没法对一个自己永远不会生成的东西做梯度更新。而 SFT 训练在一个固定的外部分布上，这个分布可以离模型当前的输出<strong>任意远</strong>，每一步梯度都在把模型往那个遥远的目标拽，完全不管模型自己「相信」什么。</p>
+
+<div class="box key">
+<span class="box-title">三篇工作的分工</span>
+Chu et al.（现象：RL 学规则、SFT 背表）→ Chen et al.（机制：KL 的两个方向，多模态分布上 mass-covering 反而更具破坏性）→ Shenfeld et al.（度量与归因：遗忘 $\approx f(\text{KL 漂移})$，且差异<strong>完全由 on-policy 数据解释</strong>）。<br>
+实践含义只有一句：<strong>能 on-policy 就 on-policy</strong>。即便 $\beta = 0$、参考模型根本没加载，你也已经拿到了一层免费的正则化——这正好解释了第 5 节那个观察：$\beta=0$ 的 GRPO run，KL 曲线自己就稳住了。
+</div>
+</section>
+
+<section>
+<h2>9. KL 之外：其余的正则化工具箱</h2>
+
+<p>后训练文献里，不少领先模型在自己的配方里塞了别的正则化手段。原文对这些内容的定位说得很坦率：<strong>它们是为了展示「领先模型是怎么把自己的配方调稳的」，而不是「这些工具在任何配方里都该用」</strong>。读这一节的正确姿势是当作案例集，而不是清单。</p>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断（本章最重要的一条）</span>
+「核心 KL 之外的正则化，往往是用来稳住某一版实验设置的<strong>脚手架</strong>——而下一代研究里这个设置就被简化掉了。」文献里出现过一堆正则化技巧，然后在同一条研究线的下一次模型迭代里消失得无影无踪。<br><br>
+所以看到一篇论文的目标函数里挂着三四个正则项时，默认假设应该是：<strong>它们是那一版配方的拐杖，不是普适的原理。</strong>照抄这些项到你自己的设置里，大概率只是引入了三四个你不知道怎么调的超参。先跑最简单的版本，出了具体的问题再针对性加。
+</div>
+
+<h3>预训练梯度混合（InstructGPT）</h3>
+
+<p>另一种看待正则化的角度：你想约束的可能不是「离某个模型不要太远」，而是「<strong>离某个数据集不要太远</strong>」。InstructGPT 就是这么干的，动机原话是「为了修复在公开 NLP 数据集上的性能回退」。</p>
+
+<p>把第 1 节的通用形式 $r = r_\theta - \lambda\, r_{\text{reg.}}$ 写成一个要最大化的目标函数（对 RL 策略采样、prompt $x$ 取自 RLHF 数据集、completion $y$ 由策略生成）：</p>
+
+$$
+J(\theta) = \E_{(x,y)\sim\mathcal{D}_{\pi_{\text{RL},\theta}}}\big[r_\theta(y\mid x) - \lambda\, r_{\text{reg.}}\big]
+$$
+
+<p>然后加上一项：在预训练语料（或者别的什么语料）上采一批文档，给标准自回归下一 token 预测的对数似然一个正的权重：</p>
+
+$$
+J(\theta) = \E_{(x,y)\sim\mathcal{D}_{\pi_{\text{RL},\theta}}}\big[r_\theta(y\mid x) - \lambda\, r_{\text{reg.}}\big] \;+\; \gamma\,\E_{x\sim\mathcal{D}_{\text{pretrain}}}\big[\log \pi_{\text{RL},\theta}(x)\big]
+$$
+
+<p>第二项就是<strong>预训练损失</strong>，只不过符号翻过来当作要最大化的奖励。$\gamma$ 控制它的权重。这个配方在实现上意味着：每个训练步除了 RL 的 batch，还要额外过一个预训练 batch，做一次普通的语言建模前向反向。这也是它在 InstructGPT 论文里被叫作 <strong>PPO-ptx</strong> 的原因。</p>
+
+<p>值得注意的是这个手段的<strong>方向</strong>：它是一个<em>前向</em> KL 式的约束（样本来自固定数据集），加在一个<em>反向</em> KL 的优化里。它想解决的问题——「RL 之后模型在传统 NLP 基准上掉分」——正是第 8 节讲的遗忘问题。而第 8 节告诉我们，这个问题的更深层原因其实是 SFT 阶段就埋下的，用更多前向 KL 去补，属于用同一类药治同一类病。这个手段在后续几代模型里基本消失了，可以作为「脚手架」的典型案例。</p>
+
+<h3>DPO 里混一项 NLL</h3>
+
+<p><a href="https://arxiv.org/abs/2404.19733">Iterative Reasoning Preference Optimization（Pang et al., 2024）</a>提出在 DPO 损失里加一个负对数似然项来平衡优化：</p>
+
+$$
+\mathcal{L}_{\text{DPO+NLL}} = \mathcal{L}_{\text{DPO}}(c_i^w, y_i^w, c_i^l, y_i^l \mid x_i) + \alpha\,\mathcal{L}_{\text{NLL}}(c_i^w, y_i^w\mid x_i)
+$$
+
+<p>展开：</p>
+
+$$
+= -\log\sigma\!\left(\beta\log\frac{P_\theta(c_i^w, y_i^w\mid x_i)}{P_{\text{ref.}}(c_i^w, y_i^w\mid x_i)} - \beta\log\frac{P_\theta(c_i^l, y_i^l\mid x_i)}{P_{\text{ref.}}(c_i^l, y_i^l\mid x_i)}\right) - \alpha\,\frac{\log P_\theta(c_i^w, y_i^w\mid x_i)}{|c_i^w| + |y_i^w|}
+$$
+
+<p>符号：$P_\theta$ 是可训练策略，$P_{\text{ref.}}$ 是冻结的参考模型（通常就是 SFT checkpoint），$(c_i^w, y_i^w)$ 和 $(c_i^l, y_i^l)$ 分别是 prompt $x_i$ 下的胜出与落败 completion（$c$ 是推理链，$y$ 是最终答案）。</p>
+
+<p>两项的分工：<strong>第一项是标准 DPO 的 logistic 损失</strong>，用对数似然比之差 $\log\frac{P_\theta}{P_{\text{ref.}}}$ 拉开胜负样本的间距，$\beta$ 控制这个偏好信号能把模型从参考模型拽多远。<strong>第二项是对胜出 completion 的长度归一化 NLL 惩罚</strong>，权重 $\alpha$，作用是让被偏好的文本在<em>绝对</em>语言建模意义上保持高似然，而不只是<em>相对</em>落败样本更好。</p>
+
+<div class="box pitfall">
+<span class="box-title">常见误区：DPO 会同时压低两边的概率</span>
+DPO 只约束<strong>比值</strong>。$\log\frac{P_\theta(y_w)}{P_{\text{ref}}(y_w)} - \log\frac{P_\theta(y_l)}{P_{\text{ref}}(y_l)}$ 变大，有两条路：抬高 $P_\theta(y_w)$，或者压低 $P_\theta(y_l)$。实践中优化器<strong>更喜欢走第二条</strong>——压低比抬高容易得多。结果就是训练过程中 $\log P_\theta(y_w)$ 和 $\log P_\theta(y_l)$ <em>双双下降</em>，只是后者掉得更快。<a href="ch08.html">第 8 章</a>详细讨论过这个现象。加 NLL 项就是最直接的补丁：给胜出样本的绝对似然一个下限，不许它跟着一起掉。<br><br>
+同样的修改也可以套到奖励模型训练上（DPO 损失和 BT 损失结构相同），用来约束 RM 保持生成合理文本的能力。
+</div>
+
+<h3>奖励模型的 margin loss（Llama 2）</h3>
+
+<p>RLHF 栈的其他部分，「控制优化」这件事定义得远没有 RL 阶段清楚。<strong>大多数奖励模型除了标准的对比损失之外没有任何正则化。</strong>直接对齐算法则把 KL 正则塞进了 $\beta$ 里（<a href="ch08.html">第 8 章</a>）。</p>
+
+<p>Llama 2 给奖励模型训练提出了一个 margin loss：</p>
+
+$$
+\mathcal{L}(\theta) = -\log\Big(\sigma\big(r_\theta(y_c\mid x) - r_\theta(y_r\mid x) - m(y_c, y_r)\big)\Big)
+$$
+
+<p>$m(y_c, y_r)$ 是两个数据点之间的<strong>间距</strong>，来自两位标注员评分之差的数值化。实现方式是让标注员在数值量表上打分，或者用量化的排序方法比如 <a href="https://en.wikipedia.org/wiki/Likert_scale">Likert 量表</a>（<a href="ch10.html">第 10 章</a>讲偏好数据时的那套量表）。</p>
+
+<p>直觉：<strong>不是所有偏好对都一样确信</strong>。「A 明显好过 B」和「A 略微好过 B」在标准 BT 损失里贡献的梯度是一样的，模型被迫把两者都推到同样的分差。加了 margin 之后，标注员标「明显更好」的对，模型必须把分差拉到 $m$ 以上才算达标；标「差不多」的对，$m\approx 0$，稍微拉开就够了。这既减少了在噪声标注上的过拟合，也让奖励模型的输出尺度更有意义。</p>
+
+<p>margin 这个思路在直接对齐文献里被用得很重：Reward-weighted DPO；<a href="https://arxiv.org/abs/2406.11704">RPO（Reward-aware Preference Optimization, Nemotron-4 340B, 2024）</a>把奖励模型分数整合进 DPO 式的更新规则；<a href="https://arxiv.org/abs/2404.16767">REBEL（Reinforcement Learning via Regressing Relative Rewards, 2024）</a>用回归损失的形式做奖励差值加权。</p>
+
+<h3>熵正则</h3>
+
+<p>经典 RL 里的标配（A3C、SAC 里的 entropy bonus）：在目标里加一项策略熵，鼓励模型保持随机性、不要过早坍缩到确定性策略。</p>
+
+$$
+J(\theta) = \E\big[r(x,y)\big] + \alpha_H \cdot H\big(\pi_\theta(\cdot\mid x, y_{&lt;t})\big)
+$$
+
+<p>在 LLM 的 RL 里，这个东西的地位很微妙。<strong>熵坍缩确实是真实且高频的失败模式</strong>：训着训着，模型对每个位置都极度自信，采样温度 1.0 生成出来的还是几乎一样的东西；group 内 rollout 全都一模一样，GRPO 的组内优势全变成 0，梯度归零，训练卡死。所以监控 token 级熵是 RLVR 训练的标准操作。</p>
+
+<p>但直接加 entropy bonus 作为解药口碑并不好——它是一个<strong>无差别</strong>的力，会同时抬高「该确定的地方」（闭合括号、固定格式串）和「该多样的地方」（推理路径选择）的熵，容易把输出搞得更不连贯。社区更常见的替代手段是从别处入手：clip-higher（DAPO 那样放宽 clip 上界，让低概率 token 有机会被抬起来）、动态采样（丢掉组内全对或全错的 prompt）、提高采样温度、以及在数据侧保证难度分布合理。</p>
+
+<div class="box warn">
+<span class="box-title">注意</span>
+熵正则不在本书第 15 章原文里，补充它是因为实际 RLVR 训练绕不过去。但注意它和本章其余内容的<strong>定位差异</strong>：KL 惩罚约束「离参考模型多远」，熵正则约束「自己的分布有多尖」。一个模型完全可能 KL 很小（说的话还像参考模型）但熵已经坍缩（只会说那几句）。<strong>两个指标要分别监控</strong>，不要用一个代替另一个。
+</div>
+
+<h3>权重平均与模型融合（model soup）</h3>
+
+<p>最后一类工具在形式上和前面完全不同：它不改目标函数，而是<strong>在参数空间里做平均</strong>，$\theta_{\text{merged}} = \sum_i w_i \theta_i$（$\sum_i w_i = 1$）。最简单的形式就是把若干 checkpoint 的权重直接算术平均。RLHF 语境下的三种典型用法：<strong>沿训练轨迹平均</strong>（平均后的模型必然落在各 checkpoint 之间，KL 漂移小于最远的那个）；<strong>把 RL 模型和参考模型插值</strong>，$\theta = (1-\alpha)\theta_{\text{ref}} + \alpha\theta_{\text{RL}}$，给你一个<strong>训练后</strong>的旋钮，在「对齐程度」和「通用能力保留」之间连续调节而不需重训；<strong>融合领域专家</strong>（数学、代码、对话分别 RL 后合并）。</p>
+
+<p>本书在<a href="https://rlhfbook.com/c/appendix-c.html">附录 C</a>里把模型融合列为「创造强模型的关键工具之一」，评价是<strong>「一个强大且简单的工具，但如何为后续融合而准备一个模型，还没有清晰的最佳实践」</strong>（参见 <a href="https://arxiv.org/abs/2410.03617">What Matters for Model Merging at Scale?, 2024</a>）。这个评价很准确：它在最终配方里几乎总能挤出一点收益，但属于炼丹术而非理论。</p>
+
+<div class="box tip">
+<span class="box-title">为什么权重平均算正则化</span>
+KL 惩罚在<strong>训练时</strong>限制模型走多远；权重平均在<strong>训练后</strong>把模型往回拉一点。两者作用在不同空间（分布空间 vs 参数空间），目标却一致——用一点点任务性能换回一部分通用性与稳健性。它最大的优势是<strong>零训练成本</strong>：可以事后融合、扫 $\alpha$、对每个融合结果都跑评测挑最好的。在「训练一次几万 GPU 小时」的规模上，这是极大的便利。
+</div>
+</section>
+
+<section>
+<h2>10. 2026：约束的锚点从「参考模型」移到「采样分布」</h2>
+
+<p>本章到这里为止讲的都是<strong>参考模型锚定</strong>的正则化：一个固定的 $\pi_{\text{ref}}$，一个反向 KL，一个系数 $\beta$。但 2026 年前沿的 agentic 配方正在做一件看起来矛盾的事——<strong>一边把 KL 惩罚彻底删掉，一边在别的地方加回更强的约束。</strong>理解这个转向是本章的收尾。</p>
+
+<h3>KL 惩罚正在消失</h3>
+
+<p>证据是明确的：</p>
+
+<ul>
+<li><a href="https://arxiv.org/abs/2602.15763">GLM-5</a> 直接把它移除了，理由是「为了加速 RL 的提升」。</li>
+<li>Kimi 也不用：<a href="https://github.com/MoonshotAI/Kimi-K3">K2 → K3 的配方里既没有 KL 惩罚，也<strong>根本没有参考策略</strong></a>。</li>
+<li><a href="https://arxiv.org/abs/2606.23321">TMax</a>（终端 agent 配方）把这笔账算给你看了：一个小的 KL <strong>能减轻坍缩的严重程度，但会降低奖励</strong>，最终配方选 $\beta = 0$。</li>
+</ul>
+
+<h3>为什么工具使用逼着大家改</h3>
+
+<p>三个技术原因叠在一起：</p>
+
+<ol>
+<li><strong>20 多轮的轨迹。</strong>一条 agentic rollout 不是「prompt → 一段回复」，而是「模型说一句 → 调工具 → 拿到结果 → 再说一句」循环二十几次。序列长度上万 token，而且中间大量 token 是<strong>工具返回的内容</strong>——那些 token 不是模型生成的，对它们算 KL 毫无意义，得小心地 mask 掉。轨迹越长，逐 token KL 的累积噪声越大，惩罚项的信噪比越差。</li>
+<li><strong>异步 / partial rollout。</strong>为了让 GPU 不空转，现代训练框架允许 rollout 和训练异步进行：这批数据是用<em>几步之前</em>的权重采的，甚至一条轨迹的前半段和后半段用的是不同版本的权重。此时「策略」和「采样器」已经不是同一个东西了。</li>
+<li><strong>训练引擎与推理引擎的数值不一致。</strong>rollout 用 vLLM / SGLang 生成，训练用 FSDP/Megatron 打分。同一份权重、同一条序列，两边算出来的 logprob<strong>就是不一样</strong>——不同的 kernel、不同的 batching、不同的数值精度累积。这个差异本身就构成一个 off-policy 的 gap。</li>
+</ol>
+
+<p>结果是：<strong>真正致命的漂移不再是「离初始模型多远」，而是「训练时看到的分布，离采样时的分布多远」。</strong>TMax 的观测很具体——不稳定性在超过 10 个 assistant 轮次之后开始增加，5 轮以下则完全不出现。这不是一个「模型跑得太远」的问题，这是一个「重要性采样比值算不准」的问题。</p>
+
+<figure>
+<img src="images/rlvr-system.png" alt="RLVR 系统：用验证函数替代奖励模型，但 RL 循环与正则化问题相同">
+<figcaption>RLVR 用可验证函数替代奖励模型，RL 循环的骨架不变，但正则化问题的形态变了。当这个循环里的「生成」这一步被换成「20 轮工具调用的异步 rollout」之后，图中「策略」和「实际产生数据的那个采样器」就分家了——而分家的程度，才是 2026 年配方真正在管的东西。</figcaption>
+</figure>
+
+<h3>新的约束长什么样：mask，而不是 clip</h3>
+
+<p>PPO 的逐 token 比值 $\rho_t = \frac{\pi_\theta(y_t)}{\pi_{\text{old}}(y_t)}$ 本来就是「训练策略与采样策略之间散度」的一个<strong>单样本、高噪声</strong>估计（注意这和第 3 节 $k_1$ 方差大的原因是同一个）。当 $\pi_{\text{old}}(y_t)$ 很小时，这个比值会剧烈爆炸——不是因为策略真的变了那么多，而是因为分母是个接近 0 的数。</p>
+
+<p><a href="https://arxiv.org/abs/2602.04879">DPPO（Divergence Proximal Policy Optimization, Qi et al., 2026）</a>的做法是：不再用逐 token 比值做 clip，而是<strong>直接估计</strong> rollout 策略与训练策略之间的散度（用二值 total variation），然后按这个散度<strong>屏蔽（mask）token</strong>。同一时期 GLM 的 IcePop、Kimi 的 log-ratio 区间做的是同一件事：<strong>把有问题的 token 的梯度直接置零，而不是把它们的贡献裁到边界值。</strong></p>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th></th><th>本章前 9 节的 KL 惩罚</th><th>2026 的采样分布约束</th></tr></thead>
+<tbody>
+<tr><td>锚点</td><td>固定的参考模型 $\pi_{\text{ref}}$（训练前的 checkpoint）</td><td>产生这批 rollout 的采样策略 $\pi_{\text{old}}$（每步都在移动）</td></tr>
+<tr><td>约束什么</td><td>总位移：模型离出发点多远</td><td>单步保真度：训练梯度是否对应真实采到的分布</td></tr>
+<tr><td>形式</td><td>目标函数里的一个惩罚项</td><td>每次更新上的一个信赖域</td></tr>
+<tr><td>失效表现</td><td>输出退化、乱码、语言漂移</td><td>训练发散、loss 尖峰、梯度爆炸</td></tr>
+<tr><td>典型实现</td><td>$\beta \cdot k_3(\pi_\theta, \pi_{\text{ref}})$</td><td>DPPO 的 TV 散度 mask、IcePop、log-ratio 区间 mask</td></tr>
+</tbody>
+</table>
+</div>
+
+<div class="box key">
+<span class="box-title">别把这两件事混起来</span>
+这是本章最容易造成理解混乱的地方，所以再说一遍：<strong>一个完整的现代 RL 训练里同时有两层约束，它们回答的是不同的问题。</strong>
+<ul>
+<li><strong>信赖域 / clip / mask</strong>（PPO 的 $\epsilon$、DPPO 的 TV mask）：约束<em>每次更新的步长</em>，锚在采样策略上。这一层<strong>永远开着</strong>——关掉它训练直接发散。它是数值稳定性问题。</li>
+<li><strong>KL-to-ref 惩罚</strong>（本章的 $\beta$）：约束<em>训练全程的总位移</em>，锚在一个固定的参考模型上。这一层<strong>可以关掉</strong>，而且 2026 年的很多配方确实关掉了。它是行为退化问题。</li>
+</ul>
+两者都用 KL 这个词、都出现在损失函数里、都有一个系数要调——但把 $\beta$ 调大<strong>不能</strong>替代 clip，把 clip 收紧<strong>也不能</strong>替代 KL 惩罚。
+</div>
+
+<div class="box tip">
+<span class="box-title">Lambert 的判断</span>
+「大多数正则化都是脚手架」这句话，在这一节得到了最好的印证——<strong>连 KL 惩罚本身，这个 2019 年以来 RLHF 的定义性组件，都正在成为脚手架。</strong>它被引入是因为奖励模型可以被 hack，而当奖励信号变成可验证的、当失败模式从「奖励被骗」变成「重要性采样算不准」时，它就被换掉了。<br><br>
+所以本章真正要教的不是「$\beta$ 该设多少」，而是<strong>怎么想正则化这件事</strong>：先确定你的失败模式是什么（读 rollout，不要只看曲线），再找那个直接针对该失败模式的约束。抄一个别人的 $\beta$ 而不知道它在防什么，等于给一个没病的人吃药。
+</div>
+</section>
+
+<section>
+<h2>本章小结</h2>
+
+<h3>速查表：KL 惩罚的每个自由度</h3>
+
+<div class="table-wrap">
+<table>
+<thead><tr><th>自由度</th><th>选项</th><th>默认建议</th></tr></thead>
+<tbody>
+<tr><td>KL 方向</td><td>反向 $\mathcal{D}_{\text{KL}}(\pi_\theta\Vert\pi_{\text{ref}})$ / 前向</td><td><strong>反向</strong>——样本免费（rollout 本来就有），且正好惩罚「跑进参考模型的低概率区」</td></tr>
+<tr><td>估计器</td><td>$k_1 = -\log\rho$ / $k_2 = \tfrac12(\log\rho)^2$ / $k_3 = \rho - 1 - \log\rho$</td><td><strong>$k_3$</strong>——无偏 + 逐元素非负 + 低方差，没有代价</td></tr>
+<tr><td>加在哪</td><td>奖励里（进 GAE）/ 损失里</td><td><strong>损失里</strong>——梯度更直接，$\beta=0$ 时可完全跳过参考模型</td></tr>
+<tr><td>聚合方式</td><td>序列求和 / 序列内均值 / batch token 均值</td><td>与你的 policy loss 的聚合方式保持一致；<strong>跨库照抄 $\beta$ 前必须先对齐这一项</strong></td></tr>
+<tr><td>$\beta$ 取值</td><td>静态常数 / 目标 KL + 控制器 / 0</td><td>RLHF-with-RM：$0.01$–$0.1$（open-instruct 用 <code>0.05</code>）；RLVR / agentic：<strong>先试 0</strong></td></tr>
+<tr><td>参考模型</td><td>SFT ckpt / 上一轮 RL ckpt / base / 无</td><td>标准 RLHF 用 <strong>SFT ckpt</strong>；多轮迭代用上一轮；$\beta=0$ 时不加载</td></tr>
+</tbody>
+</table>
+</div>
+
+<h3>要点清单</h3>
+
+<ul>
+<li><strong>14 章是病，15 章是药。</strong>过优化的规律是「跑了多远」的函数而非「训了多少步」，所以 KL 被当成一笔可以计价的<strong>优化预算</strong>。</li>
+<li><strong>KL 不是距离</strong>（不对称、不满足三角不等式），它是「用为 $Q$ 定制的编码去编 $P$ 的数据」的额外码长。行话里叫「KL 距离」是因为它作为「模型改了多少」的单一数字非常好用。</li>
+<li><strong>KL 永远是估计出来的</strong>：精确 KL 要对整个词表求和，$(B,L,|V|)$ 的张量在现代规模下装不下。三个估计器里 $k_3$ 是免费的最优解——在本章那个数值例子里，$k_1$ 的单样本标准差是真值的 8.25 倍，$k_3$ 只有 0.92 倍，而两者同样无偏。</li>
+<li><strong>符号搞反是最高频的 bug</strong>，而且不会崩。两条自检：$k_3$ 逐元素 $\ge 0$；第 0 步 KL 精确为 0 然后单调爬升。</li>
+<li><strong>$\beta$ 最初是控制器不是常数</strong>：目标 KL + 对数空间比例控制器（$K_\beta = 0.1$，误差 clip $\pm0.2$），好处是不同 seed 的 run 落在同一 KL 预算上、实验可比。现代实践回到静态小 $\beta$，或者干脆 0。</li>
+<li><strong>DPO 的 $\beta$ 和 RL 的 $\beta$ 不是一回事</strong>：前者是隐式奖励定义里的温度（不能设 0），后者是显式惩罚项的价格（可以设 0）。但方向一致：$\beta$ 小 = 允许跑得远。</li>
+<li><strong>SFT ⟺ 最小化前向 KL 到数据分布</strong>（恒等式，不是类比）；<strong>带惩罚的 RL ⟺ 最小化反向 KL 到奖励倾斜的参考策略</strong> $\pi_\star \propto \pi_{\text{ref}}\exp(r/\beta)$——同一个 $\pi_\star$ 也是 DPO 推导的起点。</li>
+<li><strong>方向由「样本从哪来」决定</strong>：数据来 → 前向 → mass-covering；模型自己来 → 反向 → mode-seeking。这条轴同时统一了 SFT、蒸馏、RL 三件事。</li>
+<li><strong>隐式正则化是真实且可测的。</strong>SFT 在 V-IRL 上把 OOD 准确率从 80.8% 打到 1.3%（毁掉了基础模型已有的空间推理），RL 把它提到 91.8%。遗忘量与 KL 漂移的相关性 $R^2 = 0.96$，且这个 KL 在<strong>新任务数据</strong>上就能测——一个极其便宜的遗忘预警仪表。</li>
+<li><strong>消融结论：on-policy 数据完全解释了 RL 与 SFT 的泛化差异，负梯度没有可辨识贡献。</strong>所以「能 on-policy 就 on-policy」，即使 $\beta = 0$ 也已经拿到一层免费正则化。</li>
+<li><strong>KL 之外的手段绝大多数是脚手架</strong>：预训练梯度混合（InstructGPT PPO-ptx）、DPO+NLL、Llama 2 的 margin loss、熵正则、权重平均。它们各自解决一个具体配方里的具体问题，下一代往往就被简化掉了。看到一堆正则项，先假设是拐杖。</li>
+<li><strong>2026 的转向</strong>：GLM-5 删掉 KL 惩罚以加速 RL，Kimi K2→K3 连参考策略都没有，TMax 实测「小 KL 减轻坍缩但降低奖励」后选了 $\beta=0$。约束的锚点从<em>参考模型</em>移到了<em>采样分布</em>（DPPO 的 TV mask、IcePop、log-ratio 区间）。</li>
+<li><strong>两层约束不要混淆</strong>：clip / mask 管每步步长（锚在采样策略，永远开着，管数值稳定）；KL-to-ref 管全程总位移（锚在固定参考模型，可以关掉，管行为退化）。</li>
+</ul>
+</section>
+
+<section>
+<h2>动手实验</h2>
+
+<p>本章没有独立的作业目录，但 <code>homework/hw3-pg</code>（策略梯度）的实验框架可以直接用来观察 KL 惩罚的行为——正则化的所有旋钮都在 <code>_src/code/policy_gradients/</code> 里。</p>
+
+<h3>实验一：$\beta$ 扫描，看 KL 预算与奖励的权衡</h3>
+
+<p>基线配置 <code>policy_gradients/configs/grpo.yaml</code> 默认是 <code>beta: 0.0</code>、<code>kl_estimator: kl3</code>。复制三份，把 <code>beta</code> 分别设成 <code>0.0 / 0.01 / 0.05 / 0.2</code>：</p>
+
+<pre><code># 参照 _src/code/CLAUDE.md 的运行方式
+uv run python -m policy_gradients.train --config policy_gradients/configs/grpo.yaml</code></pre>
+
+<p>要盯的指标：</p>
+
+<ul>
+<li><strong>KL 曲线 vs 奖励曲线</strong>。$\beta = 0$ 时 KL 应该持续爬升然后在某个区间游走；$\beta$ 越大，KL 越早进入平台，同时最终奖励越低。这条权衡曲线就是本章的全部内容的实验版本。</li>
+<li><strong>第 0 步的 KL 必须是 0</strong>（浮点误差量级）。不是 0 就说明 policy 和 ref 的前向路径不一致，先修这个再谈别的。</li>
+<li><strong>生成样本本身</strong>。$\beta = 0$ 且训练足够久时，去读 rollout——你会看到格式坍缩、重复、或者输出退化成固定模板。这是过优化的直接证据，而且它通常在奖励曲线<em>还在涨</em>的时候就已经发生了。</li>
+</ul>
+
+<h3>实验二：三个估计器的方差对比</h3>
+
+<p>把 <code>kl_estimator</code> 在 <code>kl1 / kl2 / kl3</code> 之间切换，<strong>固定 $\beta$ 和随机种子</strong>，把每步的 KL 值记录下来（不只是均值，还要记 batch 内的标准差）。你应该能重现第 3 节表格的定性结论：$k_1$ 的 batch 内标准差远大于另外两个，而且会出现负值；$k_2$ 和 $k_3$ 的均值在训练早期几乎重合、在 KL 变大之后开始分离（$k_2$ 偏低）。</p>
+
+<p>加一行断言 <code>assert (kl &gt;= -1e-6).all()</code> 到 <code>approx_kl3</code> 里，然后故意把 <code>log_probs</code> 和 <code>log_probs_ref</code> 调换位置，感受一下符号 bug 是多么安静地通过了所有类型检查。</p>
+
+<h3>实验三：测量 KL 漂移作为遗忘的代理指标</h3>
+
+<p>这个复现的是第 8 节 RL's Razor 的实操建议，用 <code>homework/hw1-sft</code> 的 SFT 流程做对照：</p>
+
+<ol>
+<li>在一个窄领域数据集上分别做 SFT 和 GRPO，训到<strong>目标任务性能相同</strong>（这一点很关键，不然比较没有意义）。</li>
+<li>用<strong>新任务的 prompt</strong>，测量微调后模型与初始模型之间的 KL 漂移。</li>
+<li>在一个完全无关的留出任务上评测两个模型，看掉了多少分。</li>
+</ol>
+
+<p>预期观察：在目标任务性能匹配的前提下，SFT 的 KL 漂移显著大于 RL，而留出任务的掉分幅度与 KL 漂移正相关。小规模下噪声会比较大，但趋势应该看得出来。</p>
+</section>
+
+<section>
+<h2>延伸阅读</h2>
+
+<h3>KL 控制的源头</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/1611.02796">Sequence Tutor: Conservative Fine-Tuning of Sequence Generation Models with KL-control (2017)</a> — LLM 之前就有 KL 控制。读它是为了看清这个技巧的动机与语言模型无关：任何「用 RL 微调一个宝贵的生成模型」的场景都需要它。</li>
+<li><a href="https://arxiv.org/abs/2010.05848">Human-centric Dialog Training via Offline Reinforcement Learning (2020)</a> — 把 KL 控制带到对话智能体，确立了它作为微调预训练模型的核心技术的地位。</li>
+<li><a href="https://arxiv.org/abs/1909.08593">Fine-Tuning Language Models from Human Preferences (2019)</a> — 第一篇 LLM + RLHF。本章第 5 节那个自适应 $\beta$ 控制器就出自这里，<a href="https://github.com/openai/lm-human-preferences">原始代码</a>至今可读。</li>
+<li><a href="http://joschu.net/blog/kl-approx.html">Approximating KL Divergence (Schulman, 博客)</a> — $k_1/k_2/k_3$ 的出处。全文不到两千字，是「碰 KL 惩罚的人必读」级别的行业常识。</li>
+</ul>
+
+<h3>正则化的具体配方</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2203.02155">InstructGPT: Training Language Models to Follow Instructions with Human Feedback (2022)</a> — PPO-ptx 的预训练梯度混合项在这里，动机原话是「修复公开 NLP 数据集上的性能回退」。</li>
+<li><a href="https://arxiv.org/abs/2307.09288">Llama 2: Open Foundation and Fine-Tuned Chat Models (2023)</a> — 奖励模型的 margin loss，以及把标注员的 Likert 评分差转成 margin 的具体做法。</li>
+<li><a href="https://arxiv.org/abs/2404.19733">Iterative Reasoning Preference Optimization (2024)</a> — DPO+NLL。理解「DPO 只约束比值，所以两边概率会一起掉」这个问题的标准修补方案。</li>
+<li><a href="https://arxiv.org/abs/2406.11704">Nemotron-4 340B Technical Report (2024)</a> — RPO：把奖励模型分数直接整合进 DPO 式更新规则的 reward-aware 变体。</li>
+<li><a href="https://arxiv.org/abs/2404.16767">REBEL: Reinforcement Learning via Regressing Relative Rewards (2024)</a> — 用回归损失做奖励差值加权，margin 思路的另一种代数形式。</li>
+<li><a href="https://arxiv.org/abs/1707.06347">Proximal Policy Optimization Algorithms (2017)</a> — 原论文里的 adaptive KL penalty 变体（超目标 1.5 倍则 $\beta$ 翻倍），是控制器思路的更早版本。</li>
+<li><a href="https://arxiv.org/abs/2007.03964">Responsive Safety in RL by PID Lagrangian Methods (2020)</a> — 把「惩罚系数就是拉格朗日乘子，乘子更新就是控制问题」这个框架讲透，读完会觉得 $\beta$ 调参不再是玄学。</li>
+<li><a href="https://arxiv.org/abs/2410.03617">What Matters for Model Merging at Scale? (2024)</a> — 权重平均 / model soup 在规模上的系统研究，本书附录 C 引用的那篇。</li>
+</ul>
+
+<h3>隐式正则化：RL 为什么忘得少</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2501.17161">SFT Memorizes, RL Generalizes (2025)</a> — 受控实验，把后训练方法当唯一变量。V-IRL 上 80.8% → 91.8%（RL）vs 80.8% → 1.3%（SFT）这组数字值得记住。</li>
+<li><a href="https://arxiv.org/abs/2510.18874">Retaining by Doing: The Role of On-Policy Data in Mitigating Forgetting (2025)</a> — 用前向/反向 KL 解释遗忘。核心洞察是「多模态分布上，mass-covering 反而更具破坏性」，颠覆了单模态直觉。</li>
+<li><a href="https://arxiv.org/abs/2509.04259">RL's Razor: Why Online Reinforcement Learning Forgets Less (2026)</a> — $R^2 = 0.96$ 的遗忘-KL 关系，以及「on-policy 数据完全解释差异、负梯度无影响」的消融。第 8 节那个便宜的遗忘预警指标就来自这里。</li>
+</ul>
+
+<h3>2026 的转向：约束采样分布</h3>
+<ul>
+<li><a href="https://arxiv.org/abs/2602.04879">Rethinking the Trust Region in LLM Reinforcement Learning (DPPO, 2026)</a> — 用直接估计的散度 mask token，替代 PPO 的逐 token 比值 clip。读它能理解「比值是散度的高噪声单样本估计」这个视角。</li>
+<li><a href="https://arxiv.org/abs/2606.23321">TMax: A Simple Recipe for Terminal Agents (2026)</a> — 少见地把「加 KL 减轻坍缩但降低奖励」这笔账明确写出来的工作，也给出了「不稳定性随 assistant 轮次增长」的具体观测。</li>
+<li><a href="https://arxiv.org/abs/2602.15763">GLM-5: From Vibe Coding to Agentic Engineering (2026)</a> — 明确移除 KL 惩罚「以加速 RL 提升」，同时引入 IcePop 做梯度屏蔽。转向的完整案例。</li>
+<li><a href="https://github.com/MoonshotAI/Kimi-K3">Kimi K3: Open Frontier Intelligence (2026)</a> — 配方里既无 KL 惩罚也无参考策略，走得最彻底的一家。</li>
+</ul>
+
+<h3>相关章节</h3>
+<ul>
+<li><a href="ch14.html">第 14 章 · 过优化</a> — 本章的问题定义在那里。不读那一章，本章的所有工具都不知道在防什么。</li>
+<li><a href="ch08.html">第 8 章 · 直接对齐</a> — $\pi_\star \propto \pi_{\text{ref}}\exp(r/\beta)$ 这个式子在那里被反解成 DPO 损失。同一个推导，两种用法。</li>
+<li><a href="ch07.html">第 7 章 · 推理与蒸馏</a> — 前向/反向 KL 在蒸馏语境下的第一次出场，「为什么反向 KL 更好」这个问题在那里被留到了本章。</li>
+<li><a href="ch06.html">第 6 章 · 策略梯度</a> — PPO 的 clip、GRPO 的组内优势、GAE，本章第 4 节讨论 KL 加在哪里时的全部背景。</li>
+</ul>
+</section>
+
+<div class="pager">
+  <a href="ch14.html"><span class="dir">← 上一章</span>过优化</a>
+  <a class="nxt" href="ch16.html"><span class="dir">下一章 →</span>评测</a>
+</div>
+
+<footer class="site">
+  基于 Nathan Lambert《RLHF Book》(rlhfbook.com, CC-BY-NC-SA) 整理翻译 · 仅供学习使用
+</footer>
+
+</main>
+</div>
+</body>
+</html>
