@@ -1,5 +1,9 @@
 # RLHF Book 中文精读
 
+> 本项目是 **Nathan Lambert《RLHF Book》的非官方中文演绎作品**，与原作者无隶属关系。
+> 原作 © Nathan Lambert，[rlhfbook.com](https://rlhfbook.com/)。
+> 本仓库按 [CC-BY-NC-SA 4.0](LICENSE) 发布，**禁止商业使用**。
+
 Nathan Lambert《RLHF Book》([rlhfbook.com](https://rlhfbook.com/)) 的中文精读文档，
 覆盖全书 17 章 + 3 个附录，并把作者配套的 11 讲课程稿融进对应章节。附 6 组可运行作业。
 
@@ -79,19 +83,25 @@ RLHF-lesson/
 
 ## 来源与许可
 
+本仓库是 Nathan Lambert《RLHF Book》的**中文演绎作品**，不是原创内容。
+
 - 原书：Nathan Lambert, *RLHF Book*, [rlhfbook.com](https://rlhfbook.com/) ·
   [GitHub](https://github.com/natolambert/rlhf-book)
-- 本文档为学习用途的中文整理，版权归原作者所有。
+- 本仓库的中文精读文档按 **CC-BY-NC-SA 4.0** 发布（见根目录 [`LICENSE`](LICENSE)）——
+  这是原作许可的 share-alike 条款所要求的。**禁止商业使用。**
 
-`_src/` 下归档的是上游原始材料，许可随附在同目录：
+`_src/` 下归档的是上游原始材料，其许可随附在同目录：
 
 | 内容 | 许可 | 文件 |
 |---|---|---|
-| `_src/chapters/`、`_src/course/`、`images/` | CC-BY-NC-SA | `_src/LICENSE-CHAPTERS` |
-| `_src/code/` | Apache-2.0 | `_src/LICENSE-CODE` |
+| `_src/chapters/`、`_src/course/`、`images/` | CC-BY-NC-SA 4.0 | `_src/LICENSE-CHAPTERS` |
+| `_src/code/` | 见下方说明 | `_src/LICENSE-CODE` |
 
-⚠️ **CC-BY-NC-SA 含「非商业 + 相同方式共享」条款。**自用与学习没有问题；
-若要公开分发本仓库，需保留署名、沿用同一许可，且不得用于商业用途。
+关于 `_src/code/` 的许可，**上游自身存在不一致**，本仓库不代为解释：
+其仓库根部的 `LICENSE-CODE` 是 **MIT**（Copyright 2025-2026 Nathan Lambert），
+而 `code/pyproject.toml` 里声明的是 `license = "Apache-2.0"`；
+其中 `policy_gradients/` 又是基于 [zafstojano/policy-gradients](https://github.com/zafstojano/policy-gradients)（Apache-2.0）改写的。
+要复用这部分代码请以上游仓库的最新声明为准。
 
 ## 环境不入库
 
